@@ -1,0 +1,41 @@
+.gitignore
+  s_4247fec39831fa::t_0c182a9d18b5a8 1-7
+README.md
+  s_4247fec39831fa::t_869c1f896e844b 1-22
+plugins/gantt-calendar-personal/LICENSE
+  s_4247fec39831fa::t_749640ef0f98cb 1-21
+plugins/gantt-calendar-personal/main.js
+  s_4247fec39831fa::t_ef79a2014bbf06 1-993
+plugins/gantt-calendar-personal/manifest.json
+  s_4247fec39831fa::t_f7ec70d39934bf 1-10
+plugins/gantt-calendar-personal/styles.css
+  s_4247fec39831fa::t_a4a01f5d96f385 1-296
+plugins/realclaudian-personal/LICENSE
+  s_4247fec39831fa::t_836c09b45199fd 1-21
+plugins/realclaudian-personal/main.js
+  s_4247fec39831fa::t_c48bdc42f324d2 1-1642
+plugins/realclaudian-personal/manifest.json
+  s_4247fec39831fa::t_4aeb166ec91303 1-10
+plugins/realclaudian-personal/styles.css
+  s_4247fec39831fa::t_dc7b6f6f132429 1-103
+updater/main.js
+  s_4247fec39831fa::t_3734a893540bba 1-146
+updater/manifest.json
+  s_4247fec39831fa::t_49649e14128f3f 1-9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fd93cffd4743f1a908869e32a74744c8396758f0",
+  "prompts": {},
+  "sessions": {
+    "s_4247fec39831fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25de8-f41a-7b12-a4b3-006d0b85f179",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    }
+  }
+}
