@@ -1,0 +1,9 @@
+{
+  "id": "personal-plugin-updates",
+  "name": "个人插件更新",
+  "version": "1.0.0",
+  "minAppVersion": "1.13.0",
+  "description": "通过 Git 和 SSH 从个人仓库更新 Claudian 和 Gantt Calendar。",
+  "author": "hhhynnn",
+  "isDesktopOnly": true
+}

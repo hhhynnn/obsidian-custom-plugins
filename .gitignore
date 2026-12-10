@@ -1,0 +1,7 @@
+.DS_Store
+/data.json
+**/data.json
+.obsidian/
+.claudian/
+.env
+.env.*
