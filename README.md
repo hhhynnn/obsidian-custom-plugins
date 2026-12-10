@@ -1,6 +1,6 @@
 # Obsidian 个人插件
 
-这个私有仓库存放 Claudian 和 Gantt Calendar 的本地修改版。每个目录包含 Obsidian 加载所需的构建文件和上游 MIT 许可证。
+这个仓库提供 Claudian 和 Gantt Calendar 的个人版构建。每个插件目录包含 Obsidian 加载所需的文件和上游 MIT 许可证。
 
 | 个人版目录 | 基于上游版本 |
 | --- | --- |
@@ -9,14 +9,38 @@
 
 Gantt Calendar 的创建和编辑弹窗使用 Command + Enter 提交，普通 Enter 可以在描述框中换行。保存时换行会转为空格，以符合单行 Markdown 任务格式。
 
-## 安装更新
+## 首次安装
 
-在 Obsidian 命令面板运行 **从个人 GitHub 更新插件**。更新器通过本机 SSH 从此仓库的 `main` 分支获取插件文件，再重新加载发生变化的已启用插件。
+在仓库页面选择 **Code → Download ZIP**，或者通过 HTTPS 克隆。
+
+```sh
+git clone https://github.com/hhhynnn/obsidian-custom-plugins.git
+```
+
+把 `plugins/` 下需要的插件目录复制到 Obsidian 库的 `.obsidian/plugins/`。重新启动 Obsidian，在 **设置 → 第三方插件** 中停用对应的上游版本，再启用带有「个人版」字样的插件。
+
+## 更新
+
+**手动更新**。下载最新版，用新版的 `manifest.json`、`main.js` 和 `styles.css` 替换已安装个人版的对应文件，然后重新启动 Obsidian。插件设置保存在各自的本地配置中。
+
+**macOS 命令面板更新**。从上面的 HTTPS 检出安装两份插件，然后启用 [Obsidian CLI](https://help.obsidian.md/cli) 并完成以下设置。
+
+1. 将 `updater/` 的两个文件复制到库中的 `.obsidian/plugins/personal-plugin-updates/`。
+2. 在同一目录创建 `data.json`。用 Git 检出目录的绝对路径替换 `checkoutPath`，用在该目录运行 `git rev-parse HEAD` 的完整输出替换 `appliedRevision`。`obsidianCli` 填写 `command -v obsidian` 返回的路径。
+
+   ```json
+   {
+     "checkoutPath": "/absolute/path/obsidian-custom-plugins",
+     "remote": "https://github.com/hhhynnn/obsidian-custom-plugins.git",
+     "appliedRevision": "替换为当前已安装文件对应的完整 Git 提交哈希",
+     "obsidianCli": "/usr/local/bin/obsidian"
+   }
+   ```
+
+3. 在 **设置 → 第三方插件** 中启用 **个人插件更新**。日后在命令面板运行 **从个人 GitHub 更新插件**，即可通过 HTTPS 从 `main` 获取更新并重新加载改动过的插件。
 
 ## 发布自己的改动
 
 1. 更新 `plugins/` 下对应目录里的 `manifest.json`、`main.js` 和 `styles.css`。
 2. 检查 `manifest.json` 的 `id` 与目录名一致。合并 Gantt Calendar 的上游代码时，将插件管理器和设置页面中的插件 ID 引用设为 `gantt-calendar-personal`。
 3. 将改动提交并推送至 `main`，再在 Obsidian 运行更新命令。
-
-个人插件设置存放在 Obsidian 本地。更新器的本机配置记录 Git 检出路径、SSH 远程地址、Obsidian CLI 路径和目前安装的 Git 提交。
