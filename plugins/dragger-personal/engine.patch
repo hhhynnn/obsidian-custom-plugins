@@ -84,10 +84,10 @@ index c8b7d0c..5fce229 100644
  // the --d-source-level CSS variable are adapter-owned contracts — hosts style
  // them in their stylesheet, the adapter never re-derives them per host.
 diff --git a/src/adapter/codemirror/locate.spec.ts b/src/adapter/codemirror/locate.spec.ts
-index 4863265..d0e372a 100644
+index 4863265..000b9cf 100644
 --- a/src/adapter/codemirror/locate.spec.ts
 +++ b/src/adapter/codemirror/locate.spec.ts
-@@ -19,6 +19,43 @@ describe('adapter/codemirror locate', () => {
+@@ -19,6 +19,79 @@ describe('adapter/codemirror locate', () => {
          expect(codeMirror.sourceListLevel('    - child', tabSize, indentUnit)).toBe(1);
      });
  
@@ -128,11 +128,47 @@ index 4863265..d0e372a 100644
 +        }
 +    });
 +
++    it('lifts a nested item after its parent branch from either side of the pane edge', () => {
++        const doc = stringDoc('- parent\n    - moving child\n    - remaining child\n- next');
++        const block = detectBlock(doc, 2, { tabSize });
++        if (!block) throw new Error('missing moving child');
++        const selection = selectOne(block);
++        const ownerDocument = { elementFromPoint: () => null } as unknown as Document;
++        const view = {
++            dom: {
++                ownerDocument,
++                getBoundingClientRect: () => ({ left: 50, top: 0, right: 800, bottom: 400 }),
++            },
++            contentDOM: {
++                getBoundingClientRect: () => ({ left: 80, top: 0, right: 780, bottom: 400 }),
++            },
++            state: { doc, facet: () => tabSize },
++            lineBlockAt: () => ({ top: 10, bottom: 30 }),
++            posAtCoords: () => doc.line(2).from,
++            documentTop: 0,
++        } as unknown as EditorView;
++        const unregister = registerView(view);
++        try {
++            const locate = (x: number) =>
++                resolveDropPositionAtPoint(view, { x, y: 18 }, selection, {
++                    config: { tabSize, listIndentUnit: indentUnit },
++                    listIndentWidthPx: 30,
++                    listGripOffsetPx: () => 54,
++                });
++            expect(locate(56)?.parent?.lines.startLine).toBe(1);
++            expect(locate(51)).toMatchObject({ line: 4, parent: null });
++            expect(locate(42)).toMatchObject({ line: 4, parent: null });
++            expect(locate(19)).toBeNull();
++        } finally {
++            unregister();
++        }
++    });
++
      it('resolves nested list drop position when dragging into an editor in another window', () => {
          const sourceDoc = stringDoc('- source item');
          const targetDoc = stringDoc('- target 1\n- target 2');
 diff --git a/src/adapter/codemirror/locate.ts b/src/adapter/codemirror/locate.ts
-index 26534cf..c88217d 100644
+index 26534cf..8a028e6 100644
 --- a/src/adapter/codemirror/locate.ts
 +++ b/src/adapter/codemirror/locate.ts
 @@ -18,7 +18,7 @@ import {
@@ -148,7 +184,7 @@ index 26534cf..c88217d 100644
      targetIndentWidth: number,
      options: MdDraggerCodeMirrorOptions,
      sourceDoc?: Doc,
-+    nestOnHoveredItem = false,
++    listGripTargeting = false,
  ): DropPosition | null {
      const hitLine = lineAtPoint(view, point);
      if (hitLine === null) return null;
@@ -156,7 +192,7 @@ index 26534cf..c88217d 100644
          targetIndentWidth,
          tabSize,
          indentUnit,
-+        nestOnHoveredItem,
++        listGripTargeting,
      });
  }
  
@@ -171,8 +207,25 @@ index 26534cf..c88217d 100644
   */
  export function resolveDropPositionAtPoint(
      sourceView: EditorView,
-@@ -114,29 +116,35 @@ export function resolveDropPositionAtPoint(
-     const targetHit = locateEditor(point.x, point.y, space);
+@@ -110,33 +112,57 @@ export function resolveDropPositionAtPoint(
+                   .width
+             : 0;
+ 
++    const gripOffset = source.type === BlockType.ListItem
++        ? options.listGripOffsetPx?.(sourceView, sourceIndentWidth)
++        : undefined;
+     const space = pointerDocument() ?? sourceView.dom.ownerDocument;
+-    const targetHit = locateEditor(point.x, point.y, space);
++    const sourceBounds = gripOffset !== undefined && sourceIndentWidth > 0 && space === sourceView.dom.ownerDocument
++        ? sourceView.dom.getBoundingClientRect()
++        : null;
++    let targetHit = locateEditor(point.x, point.y, space);
++    if (!targetHit && sourceBounds && point.x < sourceBounds.left &&
++        point.y >= sourceBounds.top && point.y <= sourceBounds.bottom &&
++        point.x >= sourceBounds.left - resolveListIndentWidthPx(options, sourceView)) {
++        // The left handle can sit closer to the pane edge than half an indent.
++        targetHit = { view: sourceView, x: point.x, y: point.y };
++    }
      if (!targetHit) return null;
      const targetPoint = { x: targetHit.x, y: targetHit.y };
 +    const moveSource = sourceDocForDrop(sourceView, targetHit.view, options.documentKey);
@@ -180,14 +233,20 @@ index 26534cf..c88217d 100644
 +    const y = options.reorderProbeY?.(sourceView, targetHit.view, targetPoint, selection) ?? targetPoint.y;
  
      let targetIndentWidth = sourceIndentWidth;
-+    let gripOffset: number | undefined;
      if (source.type === BlockType.ListItem) {
          const stepPx = resolveListIndentWidthPx(options, targetHit.view);
          if (stepPx > 0) {
-+            gripOffset = options.listGripOffsetPx?.(sourceView, sourceIndentWidth);
              const left = contentLeft(options, targetHit.view);
 -            const horizontalSteps = Math.max(0, Math.round((targetPoint.x - left) / stepPx));
-+            const horizontalSteps = Math.max(0, Math.round((targetPoint.x + (gripOffset ?? 0) - left) / stepPx));
++            let horizontalSteps = Math.max(0, Math.round((targetPoint.x + (gripOffset ?? 0) - left) / stepPx));
++            if (sourceBounds && gripOffset !== undefined && targetHit.view === sourceView) {
++                const sourceStep = sourceIndentWidth / indentUnit;
++                const gripX = left + sourceStep * stepPx - gripOffset;
++                const outdentDistance = Math.min(stepPx / 2, Math.max(4, gripX - sourceBounds.left - 1));
++                if (targetPoint.x <= gripX - outdentDistance) {
++                    horizontalSteps = Math.min(horizontalSteps, Math.max(0, Math.round(sourceStep) - 1));
++                }
++            }
              targetIndentWidth = horizontalSteps * indentUnit;
          }
      }
@@ -562,19 +621,19 @@ index 0000000..eac4e84
 +    return endLine;
 +}
 diff --git a/src/domain/markdown/drop-locate.ts b/src/domain/markdown/drop-locate.ts
-index 6aa3472..8b3e81d 100644
+index 6aa3472..2107def 100644
 --- a/src/domain/markdown/drop-locate.ts
 +++ b/src/domain/markdown/drop-locate.ts
 @@ -25,6 +25,8 @@ export type DropLocateInput = {
      targetIndentWidth: number;
      tabSize: number;
      indentUnit: number;
-+    /** A grip in the child lane targets the hovered item, including its upper half. */
-+    nestOnHoveredItem?: boolean;
++    /** Use the grip lanes to nest into the hovered item or lift out of the source branch. */
++    listGripTargeting?: boolean;
  };
  
  export function locateDropPosition(input: DropLocateInput): DropPosition {
-@@ -33,20 +35,31 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
+@@ -33,20 +35,46 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
      const line = Math.max(1, Math.min(doc.lines + 1, belowMid ? hitLine + 1 : hitLine));
  
      // x cannot veto y: root seam is always valid.
@@ -588,17 +647,35 @@ index 6aa3472..8b3e81d 100644
 -        quantizeIndent(targetIndentWidth, indentUnit),
 -        quantizeIndent(sourceIndentWidth, indentUnit) - indentUnit,
 -    );
+-    if (want <= 0) {
+-        return { doc, line, parent: null };
+-    }
 +    const requested = quantizeIndent(targetIndentWidth, indentUnit);
-+    const minimum = quantizeIndent(sourceIndentWidth, indentUnit) - indentUnit;
++    const sourceIndent = quantizeIndent(sourceIndentWidth, indentUnit);
++    const minimum = sourceIndent - indentUnit;
 +    const want = Math.max(requested, minimum);
-     if (want <= 0) {
-         return { doc, line, parent: null };
-     }
++    const sameDoc = input.sourceDoc === undefined || input.sourceDoc === doc;
++    const liftFromParent = input.listGripTargeting && sameDoc && requested < sourceIndent;
++    if (want <= 0 && !liftFromParent) return { doc, line, parent: null };
  
      const lineMap = getLineMap(doc, { tabSize });
-+    const sameDoc = input.sourceDoc === undefined || input.sourceDoc === doc;
++    const source = selection.blocks[0];
++    if (liftFromParent && source?.type === BlockType.ListItem) {
++        const parentLine = lineMap.listParentLine[source.lines.startLine];
++        const endLine = lineMap.listSubtreeEndLine[parentLine];
++        if (parentLine > 0 && line > parentLine && line <= endLine + 1 && selection.blocks.every(
++            (block) => block.type === BlockType.ListItem && lineMap.listParentLine[block.lines.startLine] === parentLine,
++        )) {
++            // Drop after the parent branch so the remaining children stay with it.
++            const outerLine = lineMap.listParentLine[parentLine];
++            const parent = outerLine > 0 ? listItemAt(doc, outerLine, tabSize) : null;
++            return { doc, line: endLine + 1, parent };
++        }
++    }
++    if (want <= 0) return { doc, line, parent: null };
++
 +    const sourceLines = sameDoc ? selectionLineRanges(doc.lines, selection) : [];
-+    const hovered = input.nestOnHoveredItem ? getLineMetaAt(lineMap, hitLine) : null;
++    const hovered = input.listGripTargeting ? getLineMetaAt(lineMap, hitLine) : null;
 +    if (hovered?.isList) {
 +        const childIndent = hovered.indentWidth + indentUnit;
 +        if (requested >= childIndent && childIndent >= minimum && !isLineNumberInRanges(hitLine, sourceLines)) {
@@ -611,7 +688,7 @@ index 6aa3472..8b3e81d 100644
      const above = line - 1;
      let parentLine = listLineAtOrAbove(lineMap, above);
      if (parentLine === null || lineMap.listSubtreeEndLine[parentLine] < above) {
-@@ -56,8 +69,6 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
+@@ -56,8 +84,6 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
      // Child indent `want` needs parent indent `want - unit`.
      // Walk up until indent ≤ desired; skip self-selection in the same document.
      const desiredParentIndent = want - indentUnit;

@@ -1,7 +1,7 @@
 {
     "id": "dragger-personal",
     "name": "Dragger（个人版）",
-    "version": "2.3.22",
+    "version": "2.3.24",
     "minAppVersion": "1.13.0",
     "description": "拖动笔记中的内容块，实时预览排序、缩进和并排分栏。",
     "author": "hhhynnn",

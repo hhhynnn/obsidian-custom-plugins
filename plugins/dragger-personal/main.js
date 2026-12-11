@@ -1658,15 +1658,28 @@ function locateDropPosition(input) {
     return { doc, line, parent: null };
   }
   const requested = quantizeIndent(targetIndentWidth, indentUnit);
-  const minimum = quantizeIndent(sourceIndentWidth, indentUnit) - indentUnit;
+  const sourceIndent = quantizeIndent(sourceIndentWidth, indentUnit);
+  const minimum = sourceIndent - indentUnit;
   const want = Math.max(requested, minimum);
-  if (want <= 0) {
-    return { doc, line, parent: null };
-  }
-  const lineMap = getLineMap(doc, { tabSize });
   const sameDoc = input.sourceDoc === void 0 || input.sourceDoc === doc;
+  const liftFromParent = input.listGripTargeting && sameDoc && requested < sourceIndent;
+  if (want <= 0 && !liftFromParent) return { doc, line, parent: null };
+  const lineMap = getLineMap(doc, { tabSize });
+  const source = selection.blocks[0];
+  if (liftFromParent && (source == null ? void 0 : source.type) === "list-item") {
+    const parentLine2 = lineMap.listParentLine[source.lines.startLine];
+    const endLine = lineMap.listSubtreeEndLine[parentLine2];
+    if (parentLine2 > 0 && line > parentLine2 && line <= endLine + 1 && selection.blocks.every(
+      (block) => block.type === "list-item" && lineMap.listParentLine[block.lines.startLine] === parentLine2
+    )) {
+      const outerLine = lineMap.listParentLine[parentLine2];
+      const parent2 = outerLine > 0 ? listItemAt(doc, outerLine, tabSize) : null;
+      return { doc, line: endLine + 1, parent: parent2 };
+    }
+  }
+  if (want <= 0) return { doc, line, parent: null };
   const sourceLines = sameDoc ? selectionLineRanges(doc.lines, selection) : [];
-  const hovered = input.nestOnHoveredItem ? getLineMetaAt(lineMap, hitLine) : null;
+  const hovered = input.listGripTargeting ? getLineMetaAt(lineMap, hitLine) : null;
   if (hovered == null ? void 0 : hovered.isList) {
     const childIndent = hovered.indentWidth + indentUnit;
     if (requested >= childIndent && childIndent >= minimum && !isLineNumberInRanges(hitLine, sourceLines)) {
@@ -3506,7 +3519,7 @@ function lineAtPoint(view, point) {
   if (typeof pos !== "number") return null;
   return view.state.doc.lineAt(pos).number;
 }
-function resolveDropPosition(view, point, selection, sourceIndentWidth, targetIndentWidth, options, sourceDoc, nestOnHoveredItem = false) {
+function resolveDropPosition(view, point, selection, sourceIndentWidth, targetIndentWidth, options, sourceDoc, listGripTargeting = false) {
   const hitLine = lineAtPoint(view, point);
   if (hitLine === null) return null;
   const doc = view.state.doc;
@@ -3523,7 +3536,7 @@ function resolveDropPosition(view, point, selection, sourceIndentWidth, targetIn
     targetIndentWidth,
     tabSize,
     indentUnit,
-    nestOnHoveredItem
+    listGripTargeting
   });
 }
 function resolveDropPositionAtPoint(sourceView, point, selection, options) {
@@ -3534,21 +3547,32 @@ function resolveDropPositionAtPoint(sourceView, point, selection, options) {
   if (source.lines.startLine < 1 || source.lines.startLine > sourceDoc.lines) return null;
   const indentUnit = resolveListIndentUnit(options);
   const sourceIndentWidth = source.type === "list-item" ? parseLine(sourceDoc.line(source.lines.startLine).text, sourceView.state.facet(import_state4.EditorState.tabSize)).indent.width : 0;
-  const space = (_a = pointerDocument()) != null ? _a : sourceView.dom.ownerDocument;
-  const targetHit = locateEditor(point.x, point.y, space);
+  const gripOffset = source.type === "list-item" ? (_a = options.listGripOffsetPx) == null ? void 0 : _a.call(options, sourceView, sourceIndentWidth) : void 0;
+  const space = (_b = pointerDocument()) != null ? _b : sourceView.dom.ownerDocument;
+  const sourceBounds = gripOffset !== void 0 && sourceIndentWidth > 0 && space === sourceView.dom.ownerDocument ? sourceView.dom.getBoundingClientRect() : null;
+  let targetHit = locateEditor(point.x, point.y, space);
+  if (!targetHit && sourceBounds && point.x < sourceBounds.left && point.y >= sourceBounds.top && point.y <= sourceBounds.bottom && point.x >= sourceBounds.left - resolveListIndentWidthPx(options, sourceView)) {
+    targetHit = { view: sourceView, x: point.x, y: point.y };
+  }
   if (!targetHit) return null;
   const targetPoint = { x: targetHit.x, y: targetHit.y };
   const moveSource = sourceDocForDrop(sourceView, targetHit.view, options.documentKey);
   if (!moveSource) return null;
-  const y = (_c = (_b = options.reorderProbeY) == null ? void 0 : _b.call(options, sourceView, targetHit.view, targetPoint, selection)) != null ? _c : targetPoint.y;
+  const y = (_d = (_c = options.reorderProbeY) == null ? void 0 : _c.call(options, sourceView, targetHit.view, targetPoint, selection)) != null ? _d : targetPoint.y;
   let targetIndentWidth = sourceIndentWidth;
-  let gripOffset;
   if (source.type === "list-item") {
     const stepPx = resolveListIndentWidthPx(options, targetHit.view);
     if (stepPx > 0) {
-      gripOffset = (_d = options.listGripOffsetPx) == null ? void 0 : _d.call(options, sourceView, sourceIndentWidth);
       const left = contentLeft(options, targetHit.view);
-      const horizontalSteps = Math.max(0, Math.round((targetPoint.x + (gripOffset != null ? gripOffset : 0) - left) / stepPx));
+      let horizontalSteps = Math.max(0, Math.round((targetPoint.x + (gripOffset != null ? gripOffset : 0) - left) / stepPx));
+      if (sourceBounds && gripOffset !== void 0 && targetHit.view === sourceView) {
+        const sourceStep = sourceIndentWidth / indentUnit;
+        const gripX = left + sourceStep * stepPx - gripOffset;
+        const outdentDistance = Math.min(stepPx / 2, Math.max(4, gripX - sourceBounds.left - 1));
+        if (targetPoint.x <= gripX - outdentDistance) {
+          horizontalSteps = Math.min(horizontalSteps, Math.max(0, Math.round(sourceStep) - 1));
+        }
+      }
       targetIndentWidth = horizontalSteps * indentUnit;
     }
   }
@@ -6467,8 +6491,7 @@ function targetInEditor(view, content, probe) {
   const placement = columnPlacement(edges, probe);
   return placement ? { target, edges, placement } : null;
 }
-function originalColumnTarget(view, slot, content, { x, y, split, viewport }) {
-  if (x < content.left || x > content.right) return null;
+function originalColumnTarget(view, slot, split, { y, viewport }) {
   const { doc } = view.state;
   const startLine = doc.lineAt(slot.origin.from).number;
   const endLine = doc.lineAt(slot.origin.to).number;
@@ -6477,7 +6500,7 @@ function originalColumnTarget(view, slot, content, { x, y, split, viewport }) {
   const top = visible.length ? Math.min(...visible.map((rect) => rect.top)) : view.documentTop + view.lineBlockAt(slot.origin.from).top;
   const bottom = visible.length ? Math.max(...visible.map((rect) => rect.bottom)) : view.documentTop + view.lineBlockAt(slot.origin.to).bottom;
   const edges = {
-    split: split != null ? split : { hitX: content.left, dividerX: content.left + content.width / 2 },
+    split,
     top: Math.max(top, viewport.top),
     bottom: Math.min(bottom, viewport.bottom)
   };
@@ -6505,23 +6528,21 @@ function resolveColumnTarget(source, point, selection, previous, space) {
     return void 0;
   }
   const wholeLayout = selection.blocks.length === 1 && (first == null ? void 0 : first.type) === BlockType.CodeBlock && readColumnsAt2(source.state.doc, first.lines.startLine);
+  const dividerX = content.left + content.width / 2;
+  const split = { hitX: dividerX, dividerX };
   const probe = {
     x,
     y,
     viewport,
     // A narrow editor can receive content inside a pane of an existing layout.
-    split: content.width >= COLUMN_MIN_WIDTH ? {
-      // Start the new split before the divider to reduce pointer travel in wide notes.
-      hitX: content.left + content.width / 3,
-      dividerX: content.left + content.width / 2
-    } : null,
+    split: content.width >= COLUMN_MIN_WIDTH ? split : null,
     allowInside: !internal && !wholeLayout
   };
   const previousColumns = previous == null ? void 0 : previous.position.columns;
   const holding = previous && previousColumns && previous.view === view && previous.source === source && previous.selection === selection && previous.position.doc === doc && previous.scrollTop === scroller.scrollTop && previous.contentLeft === content.left && previous.contentRight === content.right && y >= Math.min(previous.edges.top, previous.y) - 7 && y <= Math.max(previous.edges.bottom, previous.y) + 7 ? previous : null;
-  const slot = source === view ? columnReturnFor(view.state, selection) : void 0;
-  if (slot && holding && (previousColumns == null ? void 0 : previousColumns.returnSlot) === slot && x >= content.left && x <= content.right) return holding;
-  let candidate = slot ? originalColumnTarget(view, slot, content, probe) : null;
+  const slot = source === view && x >= split.hitX && x <= content.right ? columnReturnFor(view.state, selection) : void 0;
+  if (slot && holding && (previousColumns == null ? void 0 : previousColumns.returnSlot) === slot) return holding;
+  let candidate = slot ? originalColumnTarget(view, slot, split, probe) : null;
   if (!candidate && holding && previousColumns && !previousColumns.returnSlot) {
     const placement2 = columnPlacement(holding.edges, probe, previousColumns);
     if (placement2) {
