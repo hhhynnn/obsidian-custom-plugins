@@ -1,0 +1,23 @@
+<mxfile>
+  <diagram id="sequence" name="UML 时序图">
+    <mxGraphModel adaptiveColors="auto" grid="1" gridSize="10" page="1" pageWidth="720" pageHeight="500">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="caller" value="调用方" style="rounded=1;arcSize=16;whiteSpace=wrap;html=1;fillColor=#f1eafe;strokeColor=#a796ca;fontColor=#39295e;fontStyle=1;fontSize=15;" vertex="1" parent="1"><mxGeometry x="40" y="20" width="150" height="44" as="geometry"/></mxCell>
+        <mxCell id="app" value="应用服务" style="rounded=1;arcSize=16;whiteSpace=wrap;html=1;fillColor=#ebf2ff;strokeColor=#9aaed2;fontColor=#243e63;fontStyle=1;fontSize=15;" vertex="1" parent="1"><mxGeometry x="244" y="20" width="150" height="44" as="geometry"/></mxCell>
+        <mxCell id="service" value="下游服务" style="rounded=1;arcSize=16;whiteSpace=wrap;html=1;fillColor=#e7f6f1;strokeColor=#8ab7a6;fontColor=#255445;fontStyle=1;fontSize=15;" vertex="1" parent="1"><mxGeometry x="448" y="20" width="150" height="44" as="geometry"/></mxCell>
+        <mxCell id="caller-lifeline" style="html=1;endArrow=none;dashed=1;strokeColor=#887e9a;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="115" y="64" as="sourcePoint"/><mxPoint x="115" y="362" as="targetPoint"/></mxGeometry></mxCell>
+        <mxCell id="app-lifeline" style="html=1;endArrow=none;dashed=1;strokeColor=#887e9a;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="319" y="64" as="sourcePoint"/><mxPoint x="319" y="362" as="targetPoint"/></mxGeometry></mxCell>
+        <mxCell id="service-lifeline" style="html=1;endArrow=none;dashed=1;strokeColor=#887e9a;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="523" y="64" as="sourcePoint"/><mxPoint x="523" y="362" as="targetPoint"/></mxGeometry></mxCell>
+        <mxCell id="caller-active" style="html=1;fillColor=#f1eafe;strokeColor=#8d76b9;" vertex="1" parent="1"><mxGeometry x="109" y="123" width="12" height="204" as="geometry"/></mxCell>
+        <mxCell id="app-active" style="html=1;fillColor=#ebf2ff;strokeColor=#819cc8;" vertex="1" parent="1"><mxGeometry x="313" y="123" width="12" height="204" as="geometry"/></mxCell>
+        <mxCell id="service-active" style="html=1;fillColor=#e7f6f1;strokeColor=#7aa895;" vertex="1" parent="1"><mxGeometry x="517" y="189" width="12" height="76" as="geometry"/></mxCell>
+        <mxCell id="request" value="发起请求" style="html=1;endArrow=block;endFill=1;strokeWidth=1.6;strokeColor=#53466d;fontColor=#302941;fontSize=14;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="121" y="129" as="sourcePoint"/><mxPoint x="313" y="129" as="targetPoint"/><mxPoint x="0" y="-12" as="offset"/></mxGeometry></mxCell>
+        <mxCell id="invoke" value="调用下游" style="html=1;endArrow=block;endFill=1;strokeWidth=1.6;strokeColor=#53466d;fontColor=#302941;fontSize=14;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="325" y="195" as="sourcePoint"/><mxPoint x="517" y="195" as="targetPoint"/><mxPoint x="0" y="-12" as="offset"/></mxGeometry></mxCell>
+        <mxCell id="return" value="返回结果" style="html=1;endArrow=open;endFill=0;dashed=1;strokeWidth=1.4;strokeColor=#6d5e83;fontColor=#302941;fontSize=14;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="517" y="259" as="sourcePoint"/><mxPoint x="325" y="259" as="targetPoint"/><mxPoint x="0" y="-12" as="offset"/></mxGeometry></mxCell>
+        <mxCell id="response" value="响应调用方" style="html=1;endArrow=open;endFill=0;dashed=1;strokeWidth=1.4;strokeColor=#6d5e83;fontColor=#302941;fontSize=14;" edge="1" parent="1"><mxGeometry relative="1" as="geometry"><mxPoint x="313" y="321" as="sourcePoint"/><mxPoint x="121" y="321" as="targetPoint"/><mxPoint x="0" y="-12" as="offset"/></mxGeometry></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

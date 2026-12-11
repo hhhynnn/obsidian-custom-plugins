@@ -7,7 +7,7 @@
 | [Claudian](plugins/realclaudian-personal) | [YishenTu/claudian 2.3.54](https://github.com/YishenTu/claudian/releases/tag/2.3.54) |
 | [Gantt Calendar](plugins/gantt-calendar-personal) | [sustcsugar/obsidian-gantt-calendar 1.6.2](https://github.com/sustcsugar/obsidian-gantt-calendar/releases/tag/1.6.2) |
 
-Gantt Calendar 的创建和编辑弹窗使用 Command + Enter 提交，普通 Enter 可以在描述框中换行。保存时换行会转为空格，以符合单行 Markdown 任务格式。
+Gantt Calendar 的创建和编辑弹窗可以用快捷键确认。Windows 按 Alt + Enter，macOS 按 Command + Enter。描述框内按 Enter 换行，保存时会把换行转为空格，以符合单行 Markdown 任务格式。
 
 ## 首次安装
 

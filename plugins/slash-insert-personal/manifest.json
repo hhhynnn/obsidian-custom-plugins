@@ -1,0 +1,9 @@
+{
+  "id": "slash-insert-personal",
+  "name": "斜杠插入",
+  "version": "1.0.2",
+  "minAppVersion": "1.13.0",
+  "description": "在光标旁选择表格、可编辑 draw.io 时序图、原生提示框和其他 Markdown 插入项。",
+  "author": "Local",
+  "isDesktopOnly": false
+}
