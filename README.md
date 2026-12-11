@@ -1,11 +1,14 @@
 # Obsidian 个人插件
 
-这个仓库提供 Claudian 和 Gantt Calendar 的个人版构建。每个插件目录包含 Obsidian 加载所需的文件和上游 MIT 许可证。
+这个仓库提供 Obsidian 插件的可安装构建。基于上游修改的插件附有上游 MIT 许可证。
 
 | 个人版目录 | 基于上游版本 |
 | --- | --- |
 | [Claudian](plugins/realclaudian-personal) | [YishenTu/claudian 2.3.54](https://github.com/YishenTu/claudian/releases/tag/2.3.54) |
 | [Gantt Calendar](plugins/gantt-calendar-personal) | [sustcsugar/obsidian-gantt-calendar 1.6.2](https://github.com/sustcsugar/obsidian-gantt-calendar/releases/tag/1.6.2) |
+| [Dream Table](plugins/dream-table-personal) | [desdrianton/obsidian_my_dream_table 1.0.3](https://github.com/desdrianton/obsidian_my_dream_table/releases/tag/1.0.3) |
+| [Dragger](plugins/dragger-personal) | [Ariestar/obsidian-dragger 2.1.1](https://github.com/Ariestar/obsidian-dragger/releases/tag/2.1.1) |
+| [Slash Insert](plugins/slash-insert-personal) | 本仓库开发 |
 
 Gantt Calendar 的创建和编辑弹窗可以用快捷键确认。Windows 按 Alt + Enter，macOS 按 Command + Enter。描述框内按 Enter 换行，保存时会把换行转为空格，以符合单行 Markdown 任务格式。
 
@@ -23,7 +26,7 @@ git clone https://github.com/hhhynnn/obsidian-custom-plugins.git
 
 **手动更新**。下载最新版，用新版的 `manifest.json`、`main.js` 和 `styles.css` 替换已安装个人版的对应文件，然后重新启动 Obsidian。插件设置保存在各自的本地配置中。
 
-**macOS 命令面板更新**。从上面的 HTTPS 检出安装两份插件，然后启用 [Obsidian CLI](https://help.obsidian.md/cli) 并完成以下设置。
+**macOS 命令面板更新**适用于 Claudian 和 Gantt Calendar。安装这两个插件后，启用 [Obsidian CLI](https://help.obsidian.md/cli) 并完成以下设置。
 
 1. 将 `updater/` 的两个文件复制到库中的 `.obsidian/plugins/personal-plugin-updates/`。
 2. 在同一目录创建 `data.json`。用 Git 检出目录的绝对路径替换 `checkoutPath`，用在该目录运行 `git rev-parse HEAD` 的完整输出替换 `appliedRevision`。`obsidianCli` 填写 `command -v obsidian` 返回的路径。

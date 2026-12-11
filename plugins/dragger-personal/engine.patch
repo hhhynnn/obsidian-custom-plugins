@@ -1,0 +1,1796 @@
+diff --git a/src/adapter/codemirror/config.ts b/src/adapter/codemirror/config.ts
+index 116f8b7..2e5d8c3 100644
+--- a/src/adapter/codemirror/config.ts
++++ b/src/adapter/codemirror/config.ts
+@@ -65,10 +65,17 @@ export type MdDraggerCodeMirrorOptions = {
+     listIndentWidthPx: ListIndentWidthPx;
+     // Optional: rendered x-axis origin of the content column.
+     contentLeft?: ContentLeft;
++    /** Pixel offset from the grabbed handle to the dragged list item's text lane. */
++    listGripOffsetPx?: (source: EditorView, sourceIndentWidth: number) => number | undefined;
++    /** Vertical probe for a reorder, in the target view's coordinates. */
++    reorderProbeY?: (source: EditorView, target: EditorView, point: Point, selection: BlockSelection) => number;
+     handle?: HandleOptions;
+     locate?: LocateOptionInput;
+     externalTarget?: ExternalTargetOptionInput;
++    /** Stable file identity for panes that show the same document. */
++    documentKey?: (view: EditorView) => string | null;
+     commit?: CommitOptionInput;
++    previewEdits?: boolean;
+     // Extra host observer for pipeline output (in addition to dragTransitionEffect).
+     onChange?: (result: PipelineResult) => void;
+     // DefaultUx settings (gesture knobs + optional modules). Forwarded to Runtime.
+diff --git a/src/adapter/codemirror/decoration.ts b/src/adapter/codemirror/decoration.ts
+index 234186d..32c8484 100644
+--- a/src/adapter/codemirror/decoration.ts
++++ b/src/adapter/codemirror/decoration.ts
+@@ -1,6 +1,6 @@
+ import { EditorState, Facet, type Range } from '@codemirror/state';
+ import { Decoration, type DecorationSet, type EditorView } from '@codemirror/view';
+-import { type DropPosition, listLevel, selectionLineRanges } from '../../domain';
++import { type DropPosition, listLevel, moveSelectionLineRanges, selectionLineRanges } from '../../domain';
+ import { dragSelectionDoc, dropSeamState, type PipelineOutput, selectionFromOutputs } from '../../runtime';
+ import { type CodeMirrorGeometryOptions, contentLeft } from './config';
+ import { dropSeam } from './geometry';
+@@ -25,8 +25,13 @@ export const listIndentUnitFacet = Facet.define<number, number>({
+ 
+ /** Source-highlight line decorations derived from one engine output batch:
+  * the selected rows, each carrying its nesting level so the host can leave
+- * the nesting gap on the left. */
+-export function sourceHighlightDecoration(outputs: readonly PipelineOutput[], state: EditorState): DecorationSet {
++ * the nesting gap on the left. Hosts can include the whitespace that moves
++ * with a group without changing which blocks are selected. */
++export function sourceHighlightDecoration(
++    outputs: readonly PipelineOutput[],
++    state: EditorState,
++    includeInterBlockWhitespace = false,
++): DecorationSet {
+     const selection = selectionFromOutputs(outputs);
+     if (selection === null) return Decoration.none;
+     // Only the view that owns the drag paints the source highlight: a
+@@ -46,8 +51,11 @@ export function sourceHighlightDecoration(outputs: readonly PipelineOutput[], st
+                 'manually, add listIndentUnitFacet.of(config.listIndentUnit) to the extension array',
+         );
+     }
++    const ranges = includeInterBlockWhitespace
++        ? moveSelectionLineRanges(state.doc, selection)
++        : selectionLineRanges(state.doc.lines, selection);
+     const decorations: Range<Decoration>[] = [];
+-    for (const range of selectionLineRanges(state.doc.lines, selection)) {
++    for (const range of ranges) {
+         for (let line = range.startLine; line <= range.endLine; line++) {
+             if (line < 1 || line > state.doc.lines) continue;
+             decorations.push(
+@@ -68,7 +76,7 @@ export function sourceHighlightDecoration(outputs: readonly PipelineOutput[], st
+  * invalid when the drop is rejected. */
+ export function dropSeamDecoration(outputs: readonly PipelineOutput[], state: EditorState): DecorationSet {
+     const { position, invalid } = dropSeamState(outputs, state.doc);
+-    if (position === null) return Decoration.none;
++    if (position === null || position.columns) return Decoration.none;
+     const top = position.line <= 1;
+     const seamRow = top ? 1 : Math.min(position.line - 1, state.doc.lines);
+     return Decoration.set([
+diff --git a/src/adapter/codemirror/index.ts b/src/adapter/codemirror/index.ts
+index c8b7d0c..5fce229 100644
+--- a/src/adapter/codemirror/index.ts
++++ b/src/adapter/codemirror/index.ts
+@@ -61,7 +61,7 @@ export {
+ export { elementTarget, pointerInput } from './pointer-input';
+ export { dragRuntime, dragTransitionEffect } from './runtime-plugin';
+ export { scrollPort } from './scroll-port';
+-export { pointerDocument, pointInTopDocument } from './views';
++export { locateEditor, pointerDocument, pointInTopDocument } from './views';
+ // Render protocol + decoration builders shared by hosts: the class names and
+ // the --d-source-level CSS variable are adapter-owned contracts — hosts style
+ // them in their stylesheet, the adapter never re-derives them per host.
+diff --git a/src/adapter/codemirror/locate.spec.ts b/src/adapter/codemirror/locate.spec.ts
+index 4863265..d0e372a 100644
+--- a/src/adapter/codemirror/locate.spec.ts
++++ b/src/adapter/codemirror/locate.spec.ts
+@@ -19,6 +19,43 @@ describe('adapter/codemirror locate', () => {
+         expect(codeMirror.sourceListLevel('    - child', tabSize, indentUnit)).toBe(1);
+     });
+ 
++    it('uses the grabbed handle to distinguish a sibling seam from the hovered item’s child lane', () => {
++        const doc = stringDoc('- preceding\n- wrapped parent\n    - existing child\n- moving item');
++        const block = detectBlock(doc, 4, { tabSize });
++        if (!block) throw new Error('missing moving item');
++        const selection = selectOne(block);
++        const ownerDocument = { elementFromPoint: () => null } as unknown as Document;
++        const view = {
++            dom: {
++                ownerDocument,
++                getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 400 }),
++            },
++            contentDOM: {
++                getBoundingClientRect: () => ({ left: 100, top: 0, right: 780, bottom: 400 }),
++            },
++            state: { doc, facet: () => tabSize },
++            lineBlockAt: () => ({ top: 10, bottom: 70 }),
++            posAtCoords: () => doc.line(2).from,
++            documentTop: 0,
++        } as unknown as EditorView;
++        const unregister = registerView(view);
++        try {
++            const locate = (x: number) =>
++                resolveDropPositionAtPoint(view, { x, y: 20 }, selection, {
++                    config: { tabSize, listIndentUnit: indentUnit },
++                    listIndentWidthPx: 30,
++                    listGripOffsetPx: () => 32,
++                });
++            expect(locate(68)).toMatchObject({ line: 2, parent: null });
++            expect(locate(98)).toMatchObject({
++                line: 4,
++                parent: { type: BlockType.ListItem, lines: { startLine: 2, endLine: 3 } },
++            });
++        } finally {
++            unregister();
++        }
++    });
++
+     it('resolves nested list drop position when dragging into an editor in another window', () => {
+         const sourceDoc = stringDoc('- source item');
+         const targetDoc = stringDoc('- target 1\n- target 2');
+diff --git a/src/adapter/codemirror/locate.ts b/src/adapter/codemirror/locate.ts
+index 26534cf..c88217d 100644
+--- a/src/adapter/codemirror/locate.ts
++++ b/src/adapter/codemirror/locate.ts
+@@ -18,7 +18,7 @@ import {
+     resolveListIndentWidthPx,
+ } from './config';
+ import { elementTarget, nativePointerEvent } from './pointer-input';
+-import { locateEditor, pointerDocument } from './views';
++import { locateEditor, pointerDocument, sourceDocForDrop } from './views';
+ 
+ /**
+  * Source line for a press on a drag handle.
+@@ -62,6 +62,7 @@ export function resolveDropPosition(
+     targetIndentWidth: number,
+     options: MdDraggerCodeMirrorOptions,
+     sourceDoc?: Doc,
++    nestOnHoveredItem = false,
+ ): DropPosition | null {
+     const hitLine = lineAtPoint(view, point);
+     if (hitLine === null) return null;
+@@ -81,6 +82,7 @@ export function resolveDropPosition(
+         targetIndentWidth,
+         tabSize,
+         indentUnit,
++        nestOnHoveredItem,
+     });
+ }
+ 
+@@ -89,8 +91,8 @@ export { type SnapDropInput, snapDrop } from '../../domain';
+ /**
+  * Default multi-doc drop locate — two independent axes:
+  *   y → hit-test live views, seam on the target view
+- *   x → horizontal drag distance from the source content band, in rendered
+- *       list-indent steps → target indent width (domain clamps to structure)
++ *   x → horizontal position in rendered list-indent steps. Hosts with a
++ *       left gutter can align the grabbed handle with the text lane.
+  */
+ export function resolveDropPositionAtPoint(
+     sourceView: EditorView,
+@@ -114,29 +116,35 @@ export function resolveDropPositionAtPoint(
+     const targetHit = locateEditor(point.x, point.y, space);
+     if (!targetHit) return null;
+     const targetPoint = { x: targetHit.x, y: targetHit.y };
++    const moveSource = sourceDocForDrop(sourceView, targetHit.view, options.documentKey);
++    if (!moveSource) return null;
++    const y = options.reorderProbeY?.(sourceView, targetHit.view, targetPoint, selection) ?? targetPoint.y;
+ 
+     let targetIndentWidth = sourceIndentWidth;
++    let gripOffset: number | undefined;
+     if (source.type === BlockType.ListItem) {
+         const stepPx = resolveListIndentWidthPx(options, targetHit.view);
+         if (stepPx > 0) {
++            gripOffset = options.listGripOffsetPx?.(sourceView, sourceIndentWidth);
+             const left = contentLeft(options, targetHit.view);
+-            const horizontalSteps = Math.max(0, Math.round((targetPoint.x - left) / stepPx));
++            const horizontalSteps = Math.max(0, Math.round((targetPoint.x + (gripOffset ?? 0) - left) / stepPx));
+             targetIndentWidth = horizontalSteps * indentUnit;
+         }
+     }
+     const position = resolveDropPosition(
+         targetHit.view,
+-        targetPoint,
++        { x: targetPoint.x, y },
+         selection,
+         sourceIndentWidth,
+         targetIndentWidth,
+         options,
+-        sourceDoc,
++        moveSource,
++        gripOffset !== undefined,
+     );
+     if (position === null) return null;
+     return snapDrop({
+         raw: position,
+-        sourceDoc,
++        sourceDoc: moveSource,
+         selection,
+         sourceIndentWidth,
+         targetIndentWidth,
+diff --git a/src/adapter/codemirror/runtime-plugin.ts b/src/adapter/codemirror/runtime-plugin.ts
+index 195b349..2991229 100644
+--- a/src/adapter/codemirror/runtime-plugin.ts
++++ b/src/adapter/codemirror/runtime-plugin.ts
+@@ -1,12 +1,19 @@
+ import { EditorState, type Extension, StateEffect } from '@codemirror/state';
+-import { type EditorView, ViewPlugin } from '@codemirror/view';
++import { type EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
+ import type { BlockSelection, DropPosition } from '../../domain';
+ import { type Change, DraggerRuntime, type InputSource, type Point } from '../../runtime';
+ import { applyCommit } from './commit';
+ import { isDraggerEnabled, type MdDraggerCodeMirrorOptions, resolveConfig, resolvePerView } from './config';
+ import { lineAtPoint, lineAtScreenPoint, resolveDropPositionAtPoint, sourceLineFromInput } from './locate';
+ import { pointerInput } from './pointer-input';
+-import { broadcastToLiveViews, registerView } from './views';
++import {
++    broadcastToLiveViews,
++    pointerDocument,
++    registerView,
++    sourceDocForDrop,
++    viewForDoc,
++    withPointerDocument,
++} from './views';
+ 
+ // Broadcast channel between the runtime plugin and any visual plugin
+ // (drop indicator, selection highlight, ...) that wants to derive from
+@@ -26,6 +33,28 @@ export function dragRuntime(options: MdDraggerCodeMirrorOptions): Extension {
+         class {
+             private readonly runtime: DraggerRuntime | null = null;
+             private readonly unregisterView: (() => void) | null = null;
++            private scrollingDocument: Document | null = null;
++            private scrollFrame: number | undefined;
++
++            private readonly onScroll = (): void => {
++                const doc = this.scrollingDocument;
++                if (!doc || this.scrollFrame !== undefined) return;
++                this.scrollFrame = doc.defaultView?.requestAnimationFrame(() => {
++                    this.scrollFrame = undefined;
++                    withPointerDocument(doc, () => this.runtime?.refreshPreview());
++                });
++            };
++
++            private watchScroll(doc: Document | null): void {
++                if (doc === this.scrollingDocument) return;
++                this.scrollingDocument?.removeEventListener('scroll', this.onScroll, true);
++                if (this.scrollFrame !== undefined) {
++                    this.scrollingDocument?.defaultView?.cancelAnimationFrame(this.scrollFrame);
++                    this.scrollFrame = undefined;
++                }
++                this.scrollingDocument = doc;
++                doc?.addEventListener('scroll', this.onScroll, { capture: true, passive: true });
++            }
+ 
+             constructor(private readonly view: EditorView) {
+                 // Views the host marks disabled (e.g. Obsidian's nested
+@@ -52,25 +81,34 @@ export function dragRuntime(options: MdDraggerCodeMirrorOptions): Extension {
+                     input,
+                     document: {
+                         getDoc: () => view.state.doc,
++                        sourceForDrop: options.documentKey
++                            ? (targetDoc) => {
++                                  const target = viewForDoc(targetDoc);
++                                  return target && sourceDocForDrop(view, target, options.documentKey);
++                              }
++                            : undefined,
+                     },
+                     locate: {
+                         sourceLineFromInput: (input) =>
+                             locateOverride?.sourceLineFromInput?.(input) ?? sourceLineFromInput(view, input),
+-                        resolveDropPosition: (point, context) =>
+-                            resolveDropPositionWithExternalTarget(
++                        resolveDropPosition: (point, context) => {
++                            if (options.previewEdits) this.watchScroll(pointerDocument() ?? view.dom.ownerDocument);
++                            return resolveDropPositionWithExternalTarget(
+                                 externalTarget?.resolveDropPosition,
+                                 (fallbackPoint, fallbackContext) =>
+                                     locateOverride?.resolveDropPosition?.(fallbackPoint, fallbackContext) ??
+                                     resolveDropPositionAtPoint(view, fallbackPoint, fallbackContext.selection, options),
+                                 point,
+                                 context,
+-                            ),
++                            );
++                        },
+                         lineFromPoint: (point) =>
+                             locateOverride?.lineFromPoint?.(point) ??
+                             lineAtScreenPoint(point, view.dom.ownerDocument) ??
+                             lineAtPoint(view, point),
+                     },
+                     commit,
++                    previewEdits: options.previewEdits,
+                     onChange: (output) => {
+                         // Drag-lifecycle batches reach every live view; each
+                         // painter filters by doc identity (dropSeamState /
+@@ -92,6 +130,7 @@ export function dragRuntime(options: MdDraggerCodeMirrorOptions): Extension {
+                         } else {
+                             view.dispatch({ effects: dragTransitionEffect.of(output) });
+                         }
++                        if (output.outputs.some((item) => item.type === 'terminal')) this.watchScroll(null);
+                         options.onChange?.(output);
+                     },
+                     config: () => {
+@@ -106,7 +145,18 @@ export function dragRuntime(options: MdDraggerCodeMirrorOptions): Extension {
+                 this.runtime.mount();
+             }
+ 
++            update(update: ViewUpdate): void {
++                const runtime = this.runtime;
++                const selection = runtime?.state;
++                if (!update.docChanged || selection?.type !== 'selecting') return;
++                // A selection stores line numbers from the previous document.
++                queueMicrotask(() => {
++                    if (runtime?.state === selection) runtime.clearSelection();
++                });
++            }
++
+             destroy(): void {
++                this.watchScroll(null);
+                 this.runtime?.destroy();
+                 this.unregisterView?.();
+             }
+diff --git a/src/adapter/codemirror/views.ts b/src/adapter/codemirror/views.ts
+index e71d0d6..d7ac60d 100644
+--- a/src/adapter/codemirror/views.ts
++++ b/src/adapter/codemirror/views.ts
+@@ -29,6 +29,20 @@ export function viewForDoc(doc: Doc): EditorView | null {
+     return null;
+ }
+ 
++/** Plan same-file moves against the destination pane's synchronized snapshot. */
++export function sourceDocForDrop(
++    source: EditorView,
++    target: EditorView,
++    documentKey?: (view: EditorView) => string | null,
++): Doc | null {
++    const sourceDoc = source.state.doc;
++    const targetDoc = target.state.doc;
++    if (sourceDoc === targetDoc || !documentKey) return sourceDoc;
++    const key = documentKey(source);
++    if (key === null || key !== documentKey(target)) return sourceDoc;
++    return sourceDoc.eq(targetDoc) ? targetDoc : null;
++}
++
+ /** Windows that currently host a live editor. A pop-out is its own window. */
+ export function liveViewWindows(): Window[] {
+     const wins = new Set<Window>();
+diff --git a/src/domain/block/block-types.ts b/src/domain/block/block-types.ts
+index 4d2dd61..69754e9 100644
+--- a/src/domain/block/block-types.ts
++++ b/src/domain/block/block-types.ts
+@@ -23,4 +23,6 @@ import type { LineRange } from '../markdown/line-range-types';
+ export type Block = {
+     type: BlockType;
+     lines: LineRange;
++    /** A column handle inside a saved layout. Its lines locate the container. */
++    columnIndex?: number;
+ };
+diff --git a/src/domain/command/drop-position.ts b/src/domain/command/drop-position.ts
+index 3ebaf83..eb3956e 100644
+--- a/src/domain/command/drop-position.ts
++++ b/src/domain/command/drop-position.ts
+@@ -1,6 +1,15 @@
+ import type { Block } from '../block/block-types';
++import type { ColumnReturnSlot } from '../markdown/columns';
+ import type { Doc } from '../markdown/document-types';
+ 
++export type ColumnDrop = {
++    target: Block;
++    /** Insertion boundary, or the index of an existing column when inside is set. */
++    index: number;
++    inside?: true;
++    returnSlot?: ColumnReturnSlot;
++};
++
+ /**
+  * Drop site for one drag frame / commit.
+  * - line: insert-before (1-based seam in Doc)
+@@ -12,4 +21,5 @@ export type DropPosition = {
+     doc: Doc;
+     line: number;
+     parent: Block | null;
++    columns?: ColumnDrop;
+ };
+diff --git a/src/domain/index.ts b/src/domain/index.ts
+index 142b3d2..aac4b41 100644
+--- a/src/domain/index.ts
++++ b/src/domain/index.ts
+@@ -8,7 +8,11 @@ export { type BlockTemplate, type ConvertTo, planConvert, resolveBlockTemplate }
+ // --- block identity ---
+ export { type Block, BlockType } from './block/block-types';
+ // --- drop ---
+-export type { DropPosition } from './command/drop-position';
++export type { ColumnDrop, DropPosition } from './command/drop-position';
++export {
++    type Column, type ColumnBlock, type ColumnReturnSlot, type ColumnSpan, COLUMNS_LANGUAGE, MAX_COLUMNS,
++    columnTargetAt, formatColumns, isColumnsOpening, parseColumns, readColumnsAt,
++} from './markdown/columns';
+ // --- document ---
+ export type { Doc, DocLine, MarkerType } from './markdown/document-types';
+ export {
+@@ -47,6 +51,7 @@ export {
+     addBlocks,
+     type BlockSelection,
+     hasBlock,
++    moveSelectionLineRanges,
+     removeBlocks,
+     selectBlocks,
+     selectBlocksInLineRanges,
+diff --git a/src/domain/markdown/columns.ts b/src/domain/markdown/columns.ts
+new file mode 100644
+index 0000000..eac4e84
+--- /dev/null
++++ b/src/domain/markdown/columns.ts
+@@ -0,0 +1,137 @@
++import { detectBlock } from '../block/block-detector';
++import { type Block, BlockType } from '../block/block-types';
++import { parseLine } from '../parse/parse-line';
++import type { Doc } from './document-types';
++import { findCodeBlockRange } from './fence-scanner';
++
++export const COLUMNS_LANGUAGE = 'columns';
++export const MAX_COLUMNS = 6;
++
++export type Column = { markdown: string; weight: number };
++export type ColumnSpan = { from: number; to: number };
++/** Positions in the note after extracting a pane into its own body. */
++export type ColumnReturnSlot = {
++    moved: ColumnSpan;
++    inserted: ColumnSpan;
++    origin: ColumnSpan;
++    index: number;
++    weight: number;
++    remainingWeight?: number;
++};
++
++export type ColumnBlock = {
++    columns: Column[];
++    startLine: number;
++    endLine: number;
++    from: number;
++    to: number;
++};
++
++export function isColumnsOpening(line: string): boolean {
++    return /^ {0,3}\x60{3,}columns[ \t]*$/.test(line);
++}
++
++export function parseColumns(source: string): Column[] | null {
++    const lines = source.replace(/\r\n?/g, '\n').trimEnd().split('\n');
++    let header: { dragger?: unknown; widths?: unknown; separator?: unknown };
++    try {
++        header = JSON.parse(lines[0] ?? '');
++    } catch {
++        return null;
++    }
++    if (!header || header.dragger !== 1 || !Array.isArray(header.widths) ||
++        typeof header.separator !== 'string' || !/^<!-- column(?::\d+)? -->$/.test(header.separator) ||
++        header.widths.length < 2 || header.widths.length > MAX_COLUMNS ||
++        !header.widths.every(weight => typeof weight === 'number' && Number.isFinite(weight) && weight > 0 && weight <= 10000)) {
++        return null;
++    }
++    if (lines[1] !== header.separator || lines[lines.length - 1] !== header.separator) return null;
++    const columns: Column[] = [];
++    let first = 2;
++    for (let i = first; i < lines.length; i++) {
++        if (lines[i] !== header.separator) continue;
++        const weight = header.widths[columns.length];
++        if (weight === undefined) return null;
++        columns.push({ markdown: lines.slice(first, i).join('\n'), weight });
++        first = i + 1;
++    }
++    return columns.length === header.widths.length ? columns : null;
++}
++
++export function formatColumns(columns: readonly Column[]): string {
++    if (columns.length === 1) return columns[0].markdown;
++
++    const lines = new Set(columns.flatMap(column => column.markdown.split('\n')));
++    let separator = '<!-- column -->';
++    for (let i = 1; lines.has(separator); i++) separator = '<!-- column:' + i + ' -->';
++    const scale = Math.max(1, ...columns.map(column => column.weight / 10000));
++    const body = [
++        JSON.stringify({ dragger: 1, widths: columns.map(column => column.weight / scale), separator }),
++        separator,
++        ...columns.flatMap(column => [column.markdown, separator]),
++    ].join('\n');
++
++    let length = 3;
++    for (const line of lines) {
++        const mark = /^\s*(\x60{3,})/.exec(line)?.[1];
++        if (mark) length = Math.max(length, mark.length + 1);
++    }
++    const fence = String.fromCharCode(96).repeat(length);
++    return fence + COLUMNS_LANGUAGE + '\n' + body + '\n' + fence;
++}
++
++export function readColumnsAt(doc: Doc, line: number): ColumnBlock | null {
++    const range = findCodeBlockRange(doc, line);
++    if (!range || range.endLine <= range.startLine || !isColumnsOpening(doc.line(range.startLine).text)) return null;
++    const opening = doc.line(range.startLine);
++    const closing = doc.line(range.endLine);
++    const columns = parseColumns(doc.sliceString(opening.to + 1, closing.from - 1));
++    return columns && { ...range, columns, from: opening.from, to: closing.to };
++}
++
++/** Only whole, top-level blocks can be targets for a parallel layout. */
++export function columnTargetAt(
++    doc: Doc, line: number, tabSize: number, options: { includeHeadingSection?: boolean } = {},
++): Block | null {
++    const block = detectBlock(doc, line, { tabSize });
++    if (!block || block.type === BlockType.HorizontalRule) return null;
++    const first = doc.line(block.lines.startLine);
++    const parsed = parseLine(first.text, tabSize);
++    if (parsed.quote.depth > 1 || parsed.indent.width >= tabSize) return null;
++    if (block.type === BlockType.ListItem && parsed.indent.width > 0) return null;
++    if (parsed.quote.depth && block.type !== BlockType.Blockquote && block.type !== BlockType.Callout) return null;
++    if (options.includeHeadingSection && parsed.marker?.kind === 'heading' && block.type === BlockType.Heading) {
++        const startLine = block.lines.startLine;
++        const endLine = headingSectionEnd(doc, startLine, parsed.marker.level, tabSize);
++        return { ...block, lines: { startLine, endLine } };
++    }
++    if (block.type !== BlockType.Paragraph && block.type !== BlockType.Blockquote) return block;
++
++    // Keep adjacent source rows of a paragraph or quote together.
++    let { startLine, endLine } = block.lines;
++    const continues = (row: number) => {
++        if (detectBlock(doc, row, { tabSize })?.type !== block.type) return false;
++        const text = doc.line(row).text;
++        return block.type === BlockType.Blockquote || !/^\s*(?:!?\[\[|!\[)/.test(text);
++    };
++    if (continues(line)) {
++        while (startLine > 1 && continues(startLine - 1)) startLine--;
++        while (endLine < doc.lines && continues(endLine + 1)) endLine++;
++    }
++    return { ...block, lines: { startLine, endLine } };
++}
++
++function headingSectionEnd(doc: Doc, startLine: number, level: number, tabSize: number): number {
++    let endLine = startLine;
++    for (let line = startLine + 1; line <= doc.lines; line++) {
++        const text = doc.line(line).text;
++        if (!text.trim()) continue;
++        const { marker, quote, indent } = parseLine(text, tabSize);
++        if (
++            marker?.kind === 'heading' && marker.level <= level && quote.depth === 0 && indent.width < tabSize &&
++            detectBlock(doc, line, { tabSize })?.type === BlockType.Heading
++        ) break;
++        endLine = line;
++    }
++    return endLine;
++}
+diff --git a/src/domain/markdown/drop-locate.ts b/src/domain/markdown/drop-locate.ts
+index 6aa3472..8b3e81d 100644
+--- a/src/domain/markdown/drop-locate.ts
++++ b/src/domain/markdown/drop-locate.ts
+@@ -25,6 +25,8 @@ export type DropLocateInput = {
+     targetIndentWidth: number;
+     tabSize: number;
+     indentUnit: number;
++    /** A grip in the child lane targets the hovered item, including its upper half. */
++    nestOnHoveredItem?: boolean;
+ };
+ 
+ export function locateDropPosition(input: DropLocateInput): DropPosition {
+@@ -33,20 +35,31 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
+     const line = Math.max(1, Math.min(doc.lines + 1, belowMid ? hitLine + 1 : hitLine));
+ 
+     // x cannot veto y: root seam is always valid.
+-    if (indentUnit <= 0 || line <= 1) {
++    if (indentUnit <= 0) {
+         return { doc, line, parent: null };
+     }
+ 
+     // One drop may nest freely, but can outdent by at most one level.
+-    const want = Math.max(
+-        quantizeIndent(targetIndentWidth, indentUnit),
+-        quantizeIndent(sourceIndentWidth, indentUnit) - indentUnit,
+-    );
++    const requested = quantizeIndent(targetIndentWidth, indentUnit);
++    const minimum = quantizeIndent(sourceIndentWidth, indentUnit) - indentUnit;
++    const want = Math.max(requested, minimum);
+     if (want <= 0) {
+         return { doc, line, parent: null };
+     }
+ 
+     const lineMap = getLineMap(doc, { tabSize });
++    const sameDoc = input.sourceDoc === undefined || input.sourceDoc === doc;
++    const sourceLines = sameDoc ? selectionLineRanges(doc.lines, selection) : [];
++    const hovered = input.nestOnHoveredItem ? getLineMetaAt(lineMap, hitLine) : null;
++    if (hovered?.isList) {
++        const childIndent = hovered.indentWidth + indentUnit;
++        if (requested >= childIndent && childIndent >= minimum && !isLineNumberInRanges(hitLine, sourceLines)) {
++            const parent = listItemAt(doc, hitLine, tabSize);
++            if (parent) return { doc, line: parent.lines.endLine + 1, parent };
++        }
++    }
++    if (line <= 1) return { doc, line, parent: null };
++
+     const above = line - 1;
+     let parentLine = listLineAtOrAbove(lineMap, above);
+     if (parentLine === null || lineMap.listSubtreeEndLine[parentLine] < above) {
+@@ -56,8 +69,6 @@ export function locateDropPosition(input: DropLocateInput): DropPosition {
+     // Child indent `want` needs parent indent `want - unit`.
+     // Walk up until indent ≤ desired; skip self-selection in the same document.
+     const desiredParentIndent = want - indentUnit;
+-    const sameDoc = input.sourceDoc === undefined || input.sourceDoc === doc;
+-    const sourceLines = sameDoc ? selectionLineRanges(doc.lines, selection) : [];
+ 
+     while (parentLine > 0) {
+         const meta = getLineMetaAt(lineMap, parentLine);
+diff --git a/src/domain/markdown/fence-scanner.ts b/src/domain/markdown/fence-scanner.ts
+index 754f8d6..96fd657 100644
+--- a/src/domain/markdown/fence-scanner.ts
++++ b/src/domain/markdown/fence-scanner.ts
+@@ -6,6 +6,7 @@ export type FenceRange = { startLine: number; endLine: number };
+ type FenceLazyScanState = {
+     scannedUntilLine: number;
+     openCodeStartLine: number;
++    openCodeLength: number;
+     openMathStartLine: number;
+     fullyScanned: boolean;
+     codeRangeByLine: Map<number, FenceRange>;
+@@ -31,6 +32,7 @@ function createFenceLazyScanState(): FenceLazyScanState {
+     return {
+         scannedUntilLine: 0,
+         openCodeStartLine: 0,
++        openCodeLength: 0,
+         openMathStartLine: 0,
+         fullyScanned: false,
+         codeRangeByLine: new Map<number, FenceRange>(),
+@@ -49,7 +51,8 @@ function getFenceLazyScanState(doc: Doc): FenceLazyScanState {
+ function scanFenceLine(state: FenceLazyScanState, lineNumber: number, text: string): void {
+     // When inside a code block, only look for closing code fence
+     if (state.openCodeStartLine !== 0) {
+-        if (isCodeFenceLine(text)) {
++        const closing = /^(\x60+)[ \t]*$/.exec(text.trimStart())?.[1];
++        if (closing && closing.length >= state.openCodeLength) {
+             assignFenceRangeByLine(state.codeRangeByLine, state.openCodeStartLine, lineNumber);
+             state.openCodeStartLine = 0;
+         }
+@@ -71,6 +74,7 @@ function scanFenceLine(state: FenceLazyScanState, lineNumber: number, text: stri
+     // Code fences take priority over math fences
+     if (isCodeFenceLine(text)) {
+         state.openCodeStartLine = lineNumber;
++        state.openCodeLength = /^\x60+/.exec(text.trimStart())![0].length;
+         return;
+     }
+ 
+diff --git a/src/domain/selection/block-selection.ts b/src/domain/selection/block-selection.ts
+index 161d1e8..1522ff8 100644
+--- a/src/domain/selection/block-selection.ts
++++ b/src/domain/selection/block-selection.ts
+@@ -78,3 +78,17 @@ export function selectionLineRanges(docLines: number, selection: BlockSelection)
+         selection.blocks.map((block) => block.lines),
+     );
+ }
++
++/** Ranges moved with the group, including whitespace between consecutive picked blocks. */
++export function moveSelectionLineRanges(doc: Doc, selection: BlockSelection): LineRange[] {
++    const ranges: LineRange[] = [];
++    for (const range of selectionLineRanges(doc.lines, selection)) {
++        const previous = ranges[ranges.length - 1];
++        if (previous && doc.sliceString(doc.line(previous.endLine).to, doc.line(range.startLine).from).trim() === '') {
++            previous.endLine = range.endLine;
++        } else {
++            ranges.push(range);
++        }
++    }
++    return ranges;
++}
+diff --git a/src/domain/transaction/block-transaction.ts b/src/domain/transaction/block-transaction.ts
+index 3643340..e346a9c 100644
+--- a/src/domain/transaction/block-transaction.ts
++++ b/src/domain/transaction/block-transaction.ts
+@@ -1,4 +1,5 @@
+ import type { Doc } from '../markdown/document-types';
++import type { ColumnReturnSlot } from '../markdown/columns';
+ 
+ export type TextChange = {
+     from: number;
+@@ -6,8 +7,9 @@ export type TextChange = {
+     insert: string;
+ };
+ 
+-/** One document's worth of character patches. No selection UX fields. */
++/** One document's worth of character patches. */
+ export type DocEdit = {
+     doc: Doc;
+     changes: TextChange[];
++    columnReturn?: ColumnReturnSlot;
+ };
+diff --git a/src/domain/transaction/column-move.spec.ts b/src/domain/transaction/column-move.spec.ts
+new file mode 100644
+index 0000000..55fbac5
+--- /dev/null
++++ b/src/domain/transaction/column-move.spec.ts
+@@ -0,0 +1,199 @@
++import { describe, expect, it } from 'vitest';
++import { BlockType, type Block } from '../block/block-types';
++import { type Column, columnTargetAt, formatColumns, readColumnsAt } from '../markdown/columns';
++import { selectOne } from '../selection/block-selection';
++import type { DocEdit } from './block-transaction';
++import { columnMoveTx } from './column-move';
++import { stringDoc } from './string-doc';
++
++const block = (startLine: number, endLine = startLine, type = BlockType.Paragraph): Block => ({
++    type, lines: { startLine, endLine },
++});
++const sized = (markdown: string, weight: number): Column => ({ markdown, weight });
++
++function apply(edit: DocEdit): string {
++    let text = edit.doc.sliceString(0, edit.doc.length);
++    for (const change of [...edit.changes].sort((a, b) => b.from - a.from || b.to - a.to)) {
++        text = text.slice(0, change.from) + change.insert + text.slice(change.to);
++    }
++    return text;
++}
++
++function move(doc: ReturnType<typeof stringDoc>, source: Block, target: Block, index: number, inside?: true) {
++    return columnMoveTx({
++        sourceDoc: doc, selection: selectOne(source),
++        position: { doc, parent: null, line: target.lines.startLine, columns: { target, index, inside } },
++        tabSize: 4, indentUnit: 4,
++    });
++}
++
++function created(result: ReturnType<typeof move>): string {
++    if (!Array.isArray(result)) throw Error('Unexpected rejection: ' + result.reason);
++    return apply(result[0]);
++}
++
++describe('parallel column moves', () => {
++    it('persists literal Markdown, including fences, whitespace and separator text', () => {
++        const markdown = ['', '~~~~', '<!-- column -->', '\x60\x60\x60js', 'sample', '\x60\x60\x60', ''].join('\n');
++        const columns = [sized(markdown, 2), sized('', 1)];
++        const doc = stringDoc(formatColumns(columns));
++        const saved = readColumnsAt(doc, 4);
++        expect(saved?.columns).toEqual(columns);
++        expect(saved?.endLine).toBe(doc.lines);
++    });
++
++    it('creates two columns and leaves unrelated content in place', () => {
++        const doc = stringDoc('source\n\nkeep\n\ntarget\n\nend');
++        const text = created(move(doc, block(1), block(5), 1));
++        const result = stringDoc(text);
++        const start = result.lineAt(text.indexOf('columns')).number;
++        expect(readColumnsAt(result, start)?.columns).toEqual([sized('target', 1), sized('source', 1)]);
++        expect(text.startsWith('\nkeep\n\n')).toBe(true);
++        expect(text.endsWith('\n\nend')).toBe(true);
++        expect(text.match(/source/g)).toHaveLength(1);
++    });
++
++    it('replaces the target list item when creating columns and renumbering the remaining list', () => {
++        const doc = stringDoc('# Checklist\n\n1. First item\n2. Second item\n3. Remaining item\n\nKeep this paragraph');
++        const from = block(4, 4, BlockType.ListItem);
++        const beside = block(3, 3, BlockType.ListItem);
++        const text = created(move(doc, from, beside, 1));
++        const result = stringDoc(text);
++        const layout = readColumnsAt(result, 3)!;
++
++        expect(layout.columns.map(column => column.markdown)).toEqual(['1. First item', '2. Second item']);
++        expect(result.sliceString(layout.to)).toBe('\n\n1. Remaining item\n\nKeep this paragraph');
++        expect(text.match(/First item/g)).toHaveLength(1);
++        expect(text.match(/Second item/g)).toHaveLength(1);
++        expect(text.startsWith('# Checklist\n\n')).toBe(true);
++    });
++
++    it('replaces an existing layout when adding a numbered item and renumbering its original list', () => {
++        const original = [sized('Left column', 2), sized('Right column', 1)];
++        const doc = stringDoc(`1. Moving item\n2. Remaining item\n\n${formatColumns(original)}`);
++        const layout = block(4, doc.lines, BlockType.CodeBlock);
++        const text = created(move(doc, block(1, 1, BlockType.ListItem), layout, 2));
++
++        expect(text.startsWith('1. Remaining item\n\n')).toBe(true);
++        expect(readColumnsAt(stringDoc(text), 3)?.columns.map(column => column.markdown)).toEqual([
++            'Left column', 'Right column', '1. Moving item',
++        ]);
++        expect(text.match(/Left column/g)).toHaveLength(1);
++        expect(text.match(/Right column/g)).toHaveLength(1);
++        expect(text.match(/Moving item/g)).toHaveLength(1);
++    });
++
++    it('preserves the whole paragraph on both sides when it spans source rows', () => {
++        const doc = stringDoc('source part one\nsource part two\n\ntarget part one\ntarget part two');
++        const target = columnTargetAt(doc, 4, 4)!;
++        const text = created(move(doc, block(2), target, 0));
++        const result = stringDoc(text);
++        const layout = readColumnsAt(result, result.lineAt(text.indexOf('columns')).number);
++        expect(layout?.columns.map(column => column.markdown)).toEqual([
++            'source part one\nsource part two', 'target part one\ntarget part two',
++        ]);
++    });
++
++    it('pairs both complete heading sections and leaves the following heading in place', () => {
++        const left = '### Review\n\n1. Left detail\n\n#### Evidence\n\nParagraph';
++        const right = '### Follow-up\n\n1. Right detail\n\n\x60\x60\x60md\n### Example in a fence\n\x60\x60\x60\n\nAfter the fence';
++        const text = ['## Checklist', '', left, '', right, '', '### Next heading', '', 'Keep this'].join('\n');
++        const doc = stringDoc(text);
++        const sourceLine = doc.lineAt(text.indexOf('### Follow-up')).number;
++        const result = stringDoc(created(move(doc, block(sourceLine, sourceLine, BlockType.Heading),
++            block(3, 3, BlockType.Heading), 1)));
++        const layout = readColumnsAt(result, 3)!;
++        expect(layout.columns).toEqual([sized(left, 1), sized(right, 1)]);
++        expect(result.sliceString(layout.to).trim()).toBe('### Next heading\n\nKeep this');
++    });
++
++    it('appends to the chosen pane and removes the original list item with its remaining list renumbered', () => {
++        const original = [sized('### Review', 3), sized('### Follow-up\n\n1. Existing row', 2)];
++        const doc = stringDoc(formatColumns(original) + '\n1. Move this\n2. Keep this');
++        const before = readColumnsAt(doc, 1)!;
++        const sourceLine = before.endLine + 1;
++        const source = block(sourceLine, sourceLine, BlockType.ListItem);
++        const target = block(1, before.endLine, BlockType.CodeBlock);
++        const result = stringDoc(created(move(doc, source, target, 0, true)));
++        const layout = readColumnsAt(result, 1)!;
++
++        expect(layout.columns).toEqual([sized('### Review\n\n1. Move this', 3), original[1]]);
++        expect(result.sliceString(layout.to)).toBe('\n1. Keep this');
++        expect(move(doc, source, target, 2, true)).toMatchObject({ reason: 'no_target' });
++    });
++
++    it('fills an empty pane even when the layout already has six columns', () => {
++        const original = Array.from({ length: 6 }, (_, i) => sized(i === 2 ? '' : 'Pane ' + i, i + 1));
++        const doc = stringDoc(formatColumns(original) + '\n\nMoved text');
++        const before = readColumnsAt(doc, 1)!;
++        const result = stringDoc(created(move(doc, block(doc.lines), block(1, before.endLine, BlockType.CodeBlock), 2, true)));
++        expect(readColumnsAt(result, 1)?.columns).toEqual(original.map((pane, i) => i === 2 ? sized('Moved text', 3) : pane));
++    });
++
++    it('adds to a layout without discarding the existing width ratio', () => {
++        const doc = stringDoc(formatColumns([sized('left', 3), sized('right', 1)]) + '\n\nnew');
++        const columns = readColumnsAt(doc, 1)!;
++        const text = created(move(doc, block(doc.lines), block(1, columns.endLine, BlockType.CodeBlock), 1));
++        expect(readColumnsAt(stringDoc(text), 1)?.columns).toEqual([
++            sized('left', 3), sized('new', 2), sized('right', 1),
++        ]);
++    });
++
++    it('changes the order within the same layout without deleting its original block', () => {
++        const doc = stringDoc(formatColumns([sized('one', 1), sized('two', 3), sized('three', 2)]));
++        const target = block(1, doc.lines, BlockType.CodeBlock);
++        const text = created(move(doc, { ...target, columnIndex: 0 }, target, 3));
++        expect(readColumnsAt(stringDoc(text), 1)?.columns).toEqual([sized('two', 3), sized('three', 2), sized('one', 1)]);
++        expect(move(doc, { ...target, columnIndex: 1 }, target, 2)).toMatchObject({ reason: 'self_range_blocked' });
++    });
++
++    it('restores ordinary Markdown when a column is dragged out of a two-column layout', () => {
++        const doc = stringDoc(formatColumns([sized('- one', 1), sized('**two**', 2)]) + '\n\nbelow');
++        const saved = readColumnsAt(doc, 1)!;
++        const text = created(columnMoveTx({
++            sourceDoc: doc, selection: selectOne({ ...block(1, saved.endLine, BlockType.CodeBlock), columnIndex: 1 }),
++            position: { doc, line: doc.lines + 1, parent: null }, tabSize: 4, indentUnit: 4,
++        }));
++        expect(text).toBe('- one\n\nbelow\n\n**two**');
++    });
++
++    it.each([
++        { count: 2, index: 0, above: true },
++        { count: 2, index: 1, above: false },
++        { count: 3, index: 1, above: false },
++    ])('returns pane $index to its original slot in a $count-column layout', ({ count, index, above }) => {
++        const original = Array.from({ length: count }, (_, i) =>
++            sized('### Section ' + i + '\n\n1. Detail ' + i + '\n\n**Evidence ' + i + '**', i + 2),
++        );
++        const text = '## Intro\n\n' + formatColumns(original) + '\n\n## Outside\n\nKeep this';
++        const doc = stringDoc(text);
++        const saved = readColumnsAt(doc, 3)!;
++        const extracted = columnMoveTx({
++            sourceDoc: doc,
++            selection: selectOne({ ...block(3, saved.endLine, BlockType.CodeBlock), columnIndex: index }),
++            position: { doc, parent: null, line: above ? 3 : doc.lines + 1 },
++            tabSize: 4, indentUnit: 4,
++        });
++        if (!Array.isArray(extracted)) throw Error(extracted.reason);
++        const outside = stringDoc(apply(extracted[0]));
++        const slot = extracted[0].columnReturn!;
++        expect(outside.sliceString(slot.moved.from, slot.moved.to)).toBe(original[index].markdown);
++        const line = outside.lineAt(slot.origin.from).number;
++        const result = columnMoveTx({
++            sourceDoc: outside,
++            selection: selectOne(block(outside.lineAt(slot.moved.from).number)),
++            position: { doc: outside, parent: null, line, columns: { target: block(line), index, returnSlot: slot } },
++            tabSize: 4, indentUnit: 4,
++        });
++        expect(created(result)).toBe(text);
++    });
++
++    it('rejects dropping a block inside itself and rejects a full layout', () => {
++        const self = stringDoc('unchanged');
++        expect(move(self, block(1), block(1), 0)).toMatchObject({ reason: 'self_embedding' });
++        const full = stringDoc(formatColumns(Array.from({ length: 6 }, (_, i) => sized(String(i), 1))) + '\n\nnew');
++        const layout = readColumnsAt(full, 1)!;
++        expect(move(full, block(full.lines), block(1, layout.endLine, BlockType.CodeBlock), 2))
++            .toMatchObject({ reason: 'container_policy' });
++    });
++});
+diff --git a/src/domain/transaction/column-move.ts b/src/domain/transaction/column-move.ts
+new file mode 100644
+index 0000000..cb277e5
+--- /dev/null
++++ b/src/domain/transaction/column-move.ts
+@@ -0,0 +1,231 @@
++import { detectBlock } from '../block/block-detector';
++import { type Block, BlockType } from '../block/block-types';
++import type { ColumnDrop, DropPosition } from '../command/drop-position';
++import {
++    type Column, type ColumnBlock, type ColumnReturnSlot, MAX_COLUMNS, columnTargetAt, formatColumns, readColumnsAt,
++} from '../markdown/columns';
++import type { Doc } from '../markdown/document-types';
++import { insertTextForMove, resolveDeleteRange, resolveInsertionChange } from '../mutation';
++import { parseLine } from '../parse/parse-line';
++import { type Reject, reject } from '../result';
++import { canDropAt } from '../rules/container-policy';
++import type { BlockSelection } from '../selection/block-selection';
++import type { DocEdit, TextChange } from './block-transaction';
++import { captureMoveSource, compileDocEdit } from './move-blocks';
++import { stringDoc } from './string-doc';
++
++type ColumnOrigin = { block: ColumnBlock; index: number };
++type Source = { columns: Column[]; changes: TextChange[]; origin?: ColumnOrigin };
++type MoveInput = {
++    sourceDoc: Doc;
++    selection: BlockSelection;
++    position: DropPosition;
++    tabSize: number;
++    indentUnit: number;
++};
++
++function sourceForMove(input: MoveInput): Source | null {
++    const { selection, sourceDoc, tabSize } = input;
++    const single = selection.blocks.length === 1 ? selection.blocks[0] : null;
++    if (single?.columnIndex !== undefined) {
++        const block = readColumnsAt(sourceDoc, single.lines.startLine);
++        const index = single.columnIndex;
++        const column = block?.columns[index];
++        if (!block || !column) return null;
++        const remaining = block.columns.filter((_, i) => i !== index);
++        return {
++            columns: [column],
++            changes: [{ from: block.from, to: block.to, insert: formatColumns(remaining) }],
++            origin: { block, index },
++        };
++    }
++
++    const expanded = single && (
++        single.type === BlockType.Paragraph || single.type === BlockType.Blockquote || single.type === BlockType.Heading
++    )
++        ? columnTargetAt(sourceDoc, single.lines.startLine, tabSize, { includeHeadingSection: true })
++        : null;
++    const captured = captureMoveSource(sourceDoc, expanded ? { blocks: [expanded] } : selection);
++    if (!captured) return null;
++    const layout = single && readColumnsAt(sourceDoc, single.lines.startLine);
++    const markdown = captured.payload.segments
++        .map(segment => sourceDoc.sliceString(segment.from, segment.to))
++        .join('\n\n');
++    const columnText = single?.type === BlockType.ListItem
++        ? insertTextForMove({
++              doc: sourceDoc,
++              sourceBlock: single,
++              sourceContent: markdown,
++              targetLineNumber: input.position.line,
++              position: { ...input.position, parent: null },
++              tabSize,
++              indentUnit: input.indentUnit,
++          }).replace(/\n$/, '')
++        : markdown;
++    return {
++        columns: layout ? layout.columns : [{ markdown: columnText, weight: 1 }],
++        changes: captured.payload.segments.map(segment => ({ from: segment.deleteFrom, to: segment.deleteTo, insert: '' })),
++    };
++}
++
++function hasOverlap(a: TextChange, b: TextChange): boolean {
++    return a.from < b.to && b.from < a.to;
++}
++
++function besideBlock(input: MoveInput, source: Source, drop: ColumnDrop): DocEdit[] | Reject {
++    const { position, sourceDoc, selection, tabSize } = input;
++    const { target: anchor, index } = drop;
++    const doc = position.doc;
++    const target = anchor.type === BlockType.Heading && selection.blocks[0]?.type === BlockType.Heading
++        ? columnTargetAt(doc, anchor.lines.startLine, tabSize, { includeHeadingSection: true })
++        : anchor;
++    if (!target) return reject('no_target');
++    const layout = readColumnsAt(doc, target.lines.startLine);
++    const from = doc.line(target.lines.startLine).from;
++    const to = doc.line(target.lines.endLine).to;
++    const targetRange = { from, to, insert: '' };
++    const sameLayout = sourceDoc === doc && source.origin?.block.from === from;
++    const columns = layout ? [...layout.columns] : [{ markdown: doc.sliceString(from, to), weight: 1 }];
++    if (index < 0 || index > columns.length) return reject('no_target');
++
++    if (sameLayout && source.origin) {
++        const sourceIndex = source.origin.index;
++        if (index === sourceIndex || index === sourceIndex + 1) return reject('self_range_blocked');
++        const [column] = columns.splice(sourceIndex, 1);
++        columns.splice(index > sourceIndex ? index - 1 : index, 0, column);
++        return [{ doc, changes: [{ from, to, insert: formatColumns(columns) }] }];
++    }
++
++    if (sourceDoc === doc && source.changes.some(change => hasOverlap(change, targetRange))) {
++        return reject('self_embedding');
++    }
++    if (columns.length + source.columns.length > MAX_COLUMNS) return reject('container_policy');
++
++    const average = columns.reduce((sum, column) => sum + column.weight, 0) / columns.length;
++    const sourceTotal = source.columns.reduce((sum, column) => sum + column.weight, 0);
++    const incoming = source.columns.map(column => ({
++        ...column,
++        weight: column.weight * (average * source.columns.length) / sourceTotal,
++    }));
++    columns.splice(index, 0, ...incoming);
++    // A fence is independent of the blocks immediately above and below it.
++    const before = target.lines.startLine > 1 && doc.line(target.lines.startLine - 1).text.trim() ? '\n' : '';
++    const after = target.lines.endLine < doc.lines && doc.line(target.lines.endLine + 1).text.trim() ? '\n' : '';
++    return replaceColumnTarget(input, source, { from, to, insert: before + formatColumns(columns) + after });
++}
++
++function appendToColumn(input: MoveInput, source: Source, { target, index }: ColumnDrop): DocEdit[] | Reject {
++    const { position: { doc }, sourceDoc } = input;
++    const layout = readColumnsAt(doc, target.lines.startLine);
++    const pane = layout?.columns[index];
++    if (!layout || !pane) return reject('no_target');
++    if (source.origin || source.columns.length !== 1) return reject('container_policy');
++
++    const { from, to } = layout;
++    const replacement = { from, to, insert: '' };
++    if (sourceDoc === doc && source.changes.some(change => hasOverlap(change, replacement))) {
++        return reject('self_embedding');
++    }
++
++    const incoming = source.columns[0].markdown;
++    if (!incoming.trim()) return reject('no_insert_text');
++    const { markdown } = pane;
++    let separator = '';
++    if (markdown && !markdown.endsWith('\n\n')) {
++        separator = markdown.endsWith('\n') ? '\n' : '\n\n';
++    }
++    const columns = [...layout.columns];
++    columns[index] = { ...pane, markdown: markdown + separator + incoming };
++    replacement.insert = formatColumns(columns);
++    return replaceColumnTarget(input, source, replacement);
++}
++
++function replaceColumnTarget(input: MoveInput, source: Source, change: TextChange): DocEdit[] {
++    const { position: { doc }, sourceDoc } = input;
++    if (sourceDoc !== doc) return [{ doc, changes: [change] }, { doc: sourceDoc, changes: source.changes }];
++    if (source.origin) return [{ doc, changes: [change, ...source.changes].sort((a, b) => a.from - b.from) }];
++    return [compileDocEdit(doc, [change, ...source.changes], text => parseLine(text, input.tabSize))];
++}
++
++function extractColumn(input: MoveInput, source: Source, origin: ColumnOrigin): DocEdit[] | Reject {
++    const { position, sourceDoc } = input;
++    const doc = position.doc;
++    const markdown = source.columns[0].markdown;
++    if (!markdown.trim()) return reject('no_insert_text');
++    const contents = stringDoc(markdown);
++    const first = detectBlock(contents, 1, { tabSize: input.tabSize });
++    const list = first?.type === BlockType.ListItem && first.lines.endLine === contents.lines;
++    if (position.parent && !list) return reject('inside_list');
++    const block = first ?? { type: BlockType.Paragraph, lines: { startLine: 1, endLine: contents.lines } };
++    const decision = canDropAt(doc, block, position.line, { tabSize: input.tabSize });
++    if (!decision.allowDrop) return reject(decision.rejectReason ?? 'container_policy');
++    const text = list && first
++        ? insertTextForMove({
++              doc, sourceBlock: first, sourceContent: markdown, targetLineNumber: position.line,
++              position, tabSize: input.tabSize, indentUnit: input.indentUnit,
++          })
++        : markdown + '\n';
++    const before = !list && position.line > 1 && doc.line(position.line - 1).text.trim() ? '\n' : '';
++    const after = !list && position.line <= doc.lines && doc.line(position.line).text.trim() ? '\n' : '';
++    const insertion = resolveInsertionChange(doc, position.line, before + text + after);
++    const change = { from: insertion.pos, to: insertion.pos, insert: insertion.text };
++    if (sourceDoc !== doc) return [{ doc, changes: [change] }, { doc: sourceDoc, changes: source.changes }];
++
++    const [replacement] = source.changes;
++    if (insertion.pos > replacement.from && insertion.pos < replacement.to) {
++        return reject('insertion_inside_deleted_range');
++    }
++
++    const beforeOrigin = insertion.pos <= replacement.from;
++    const insertedFrom = insertion.pos + (beforeOrigin ? 0 : replacement.insert.length - (replacement.to - replacement.from));
++    const originFrom = replacement.from + (beforeOrigin ? insertion.text.length : 0);
++    const movedFrom = insertedFrom + before.length + Number(position.line > doc.lines);
++    return [{
++        doc,
++        changes: insertion.pos === replacement.from
++            ? [{ ...replacement, insert: insertion.text + replacement.insert }]
++            : beforeOrigin ? [change, replacement] : [replacement, change],
++        columnReturn: {
++            moved: { from: movedFrom, to: movedFrom + text.length - 1 },
++            inserted: { from: insertedFrom, to: insertedFrom + insertion.text.length },
++            origin: { from: originFrom, to: originFrom + replacement.insert.length },
++            index: origin.index,
++            weight: source.columns[0].weight,
++            remainingWeight: origin.block.columns.length === 2 ? origin.block.columns[1 - origin.index].weight : undefined,
++        },
++    }];
++}
++
++function returnColumn(input: MoveInput, slot: ColumnReturnSlot): DocEdit[] | Reject {
++    const { doc } = input.position;
++    const { origin, moved, inserted, index, weight, remainingWeight } = slot;
++    if (doc !== input.sourceDoc || moved.from < 0 || moved.to <= moved.from || moved.to > doc.length ||
++        origin.from < 0 || origin.to < origin.from || origin.to > doc.length) return reject('no_target');
++    const markdown = doc.sliceString(moved.from, moved.to);
++    if (!markdown.trim()) return reject('no_insert_text');
++
++    const layout = readColumnsAt(doc, doc.lineAt(origin.from).number);
++    const columns = remainingWeight !== undefined
++        ? [{ markdown: doc.sliceString(origin.from, origin.to), weight: remainingWeight }]
++        : layout && layout.from === origin.from && layout.to === origin.to ? [...layout.columns] : null;
++    if (!columns || index < 0 || index > columns.length || columns.length >= MAX_COLUMNS) return reject('no_target');
++    columns.splice(index, 0, { markdown, weight });
++
++    // Remove extraction padding when it still contains only whitespace.
++    const usePadding = inserted.from >= 0 && inserted.from <= moved.from && moved.to <= inserted.to &&
++        inserted.to <= doc.length && !doc.sliceString(inserted.from, moved.from).trim() &&
++        !doc.sliceString(moved.to, inserted.to).trim();
++    const remove = { ...(usePadding ? inserted : resolveDeleteRange(doc, moved.from, moved.to)), insert: '' };
++    const replace = { ...origin, insert: formatColumns(columns) };
++    if (hasOverlap(remove, replace)) return reject('self_embedding');
++    return [{ doc, changes: [remove, replace].sort((a, b) => a.from - b.from) }];
++}
++
++export function columnMoveTx(input: MoveInput): DocEdit[] | Reject {
++    const drop = input.position.columns;
++    if (drop?.returnSlot) return returnColumn(input, drop.returnSlot);
++    const source = sourceForMove(input);
++    if (!source) return reject('empty_selection');
++    if (drop) return drop.inside ? appendToColumn(input, source, drop) : besideBlock(input, source, drop);
++    return source.origin ? extractColumn(input, source, source.origin) : reject('unsupported_command');
++}
+diff --git a/src/domain/transaction/move-blocks.spec.ts b/src/domain/transaction/move-blocks.spec.ts
+index bbab3a5..d862dde 100644
+--- a/src/domain/transaction/move-blocks.spec.ts
++++ b/src/domain/transaction/move-blocks.spec.ts
+@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
+ import { detectBlock } from '../block/block-detector';
+ import type { DropPosition } from '../command/drop-position';
+ import { planMove } from '../move/move-plan';
+-import { selectOne } from '../selection/block-selection';
++import { selectBlocks, selectOne } from '../selection/block-selection';
+ import type { DocEdit } from './block-transaction';
+ import { moveTx } from './move-blocks';
+ import { stringDoc } from './string-doc';
+@@ -10,13 +10,16 @@ import { stringDoc } from './string-doc';
+ const tabSize = 4;
+ const indentUnit = 4;
+ 
+-/** Move the block at fromLine to the seam before toLine and apply the edits. */
+-function moveAndApply(text: string, fromLine: number, toLine: number): string {
++/** Move the selected blocks to the seam before toLine and apply the edits. */
++function moveAndApply(text: string, from: number | number[], toLine: number): string {
+     const doc = stringDoc(text);
+-    const block = detectBlock(doc, fromLine, { tabSize });
+-    if (!block) throw new Error(`no block at line ${fromLine}`);
++    const blocks = (typeof from === 'number' ? [from] : from).map(line => {
++        const block = detectBlock(doc, line, { tabSize });
++        if (!block) throw new Error(`no block at line ${line}`);
++        return block;
++    });
+     const position: DropPosition = { doc, line: toLine, parent: null };
+-    const planned = planMove({ sourceDoc: doc, selection: selectOne(block), position, tabSize, indentUnit });
++    const planned = planMove({ sourceDoc: doc, selection: selectBlocks(blocks), position, tabSize, indentUnit });
+     if (planned.type !== 'ok') throw new Error(`plan rejected: ${planned.reason}`);
+     const edits = moveTx({ sourceDoc: doc, plan: planned.value });
+     if (!Array.isArray(edits)) throw new Error(`move rejected: ${edits.reason}`);
+@@ -34,6 +37,19 @@ function applyEdits(text: string, edits: DocEdit[]): string {
+     return out;
+ }
+ 
++describe('moveTx selected groups', () => {
++    it('keeps empty lines and whitespace between a selected heading and its list', () => {
++        const group = '## Checklist\n\n \t\n1. First item\n2. Second item';
++        const text = `Intro\n\n${group}\n\nKeep\n\nDestination\n\nFooter`;
++        expect(moveAndApply(text, [3, 6, 7], 12)).toBe(`Intro\n\n\nKeep\n\nDestination\n${group}\n\nFooter`);
++    });
++
++    it('leaves a skipped block between disjoint selections in place', () => {
++        const text = 'First\n\nStay here\n\nLast\n\nDestination';
++        expect(moveAndApply(text, [1, 5], 8)).toBe('\nStay here\n\n\nDestination\nFirst\nLast');
++    });
++});
++
+ describe('moveTx ordered-list renumber', () => {
+     it('renumbers the run when an item is moved to the top', () => {
+         expect(moveAndApply('1. a\n2. b\n3. c', 2, 1)).toBe('1. b\n2. a\n3. c');
+diff --git a/src/domain/transaction/move-blocks.ts b/src/domain/transaction/move-blocks.ts
+index 3eae71f..21095ca 100644
+--- a/src/domain/transaction/move-blocks.ts
++++ b/src/domain/transaction/move-blocks.ts
+@@ -6,7 +6,7 @@ import { insertTextForMove, resolveDeleteRange, resolveInsertionChange } from '.
+ import { isListLine, listMarkerType, parseLine } from '../parse/parse-line';
+ import type { ParsedLine } from '../parse/types';
+ import { type Reject, reject } from '../result';
+-import { type BlockSelection, selectionLineRanges } from '../selection/block-selection';
++import { type BlockSelection, moveSelectionLineRanges } from '../selection/block-selection';
+ import type { DocEdit, TextChange } from './block-transaction';
+ import { renumberRunsNear } from './list-renumber';
+ import { buildPosMapper } from './pos-map';
+@@ -32,7 +32,7 @@ export type CapturedMoveSource = {
+ };
+ 
+ export function captureMoveSource(doc: Doc, selection: BlockSelection): CapturedMoveSource | null {
+-    const ranges = selectionLineRanges(doc.lines, selection);
++    const ranges = moveSelectionLineRanges(doc, selection);
+     if (ranges.length === 0) return null;
+ 
+     const segments = ranges.map((range) => {
+@@ -104,7 +104,7 @@ export function moveTx(params: { sourceDoc: Doc; plan: MovePlan }): DocEdit[] |
+     return [compileDocEdit(targetDoc, geometry, parse)];
+ }
+ 
+-function compileDocEdit(doc: Doc, geometry: TextChange[], parse: (line: string) => ParsedLine): DocEdit {
++export function compileDocEdit(doc: Doc, geometry: TextChange[], parse: (line: string) => ParsedLine): DocEdit {
+     if (geometry.length === 0) {
+         return { doc, changes: [] };
+     }
+@@ -193,7 +193,9 @@ function composeOnOriginal(doc: Doc, geometry: TextChange[], renumber: TextChang
+         if (c.insert.length > 0) {
+             insert = c;
+             insertStart = c.from + editedDeltaBefore(sorted, c.from);
+-            insertEnd = insert.from;
++            // A column layout replaces its target. Keep the full range when
++            // composing the nearby marker changes into the same transaction.
++            insertEnd = insert.to;
+             break;
+         }
+     }
+diff --git a/src/pipeline/pipeline-types.ts b/src/pipeline/pipeline-types.ts
+index dbd7e2d..38b7f4d 100644
+--- a/src/pipeline/pipeline-types.ts
++++ b/src/pipeline/pipeline-types.ts
+@@ -2,6 +2,7 @@ import type { DropPosition } from '../domain/command/drop-position';
+ import type { Doc } from '../domain/markdown/document-types';
+ import type { RejectReason } from '../domain/result';
+ import type { BlockSelection } from '../domain/selection/block-selection';
++import type { DocEdit } from '../domain/transaction/block-transaction';
+ 
+ export type DragCancelReason =
+     | RejectReason
+@@ -15,6 +16,8 @@ export type DragCancelReason =
+ export type DragDropSnapshot = {
+     position: DropPosition | null;
+     rejectReason?: DragCancelReason | null;
++    /** The edits projected while dragging, before any editor changes. */
++    edits?: readonly DocEdit[];
+ };
+ 
+ export type DropResolution =
+diff --git a/src/runtime/default-ux.spec.ts b/src/runtime/default-ux.spec.ts
+index 9132b1e..8be768e 100644
+--- a/src/runtime/default-ux.spec.ts
++++ b/src/runtime/default-ux.spec.ts
+@@ -8,6 +8,7 @@ import type { InputSource, MoveInput, PipelineResult, PressInput, ReleaseInput }
+ 
+ function createHarness(
+     selectionFromInput?: (input: PressInput, anchor: ReturnType<typeof blockAt>) => BlockSelection | null,
++    dragSelectionImmediately = false,
+ ) {
+     const doc = stringDoc('alpha\n\nbeta');
+     let pressHandler: (input: PressInput) => void = () => undefined;
+@@ -44,6 +45,7 @@ function createHarness(
+                 dragStartMoveThresholdPx: 4,
+                 dragCancelMoveThresholdPx: 12,
+                 multiSelectEnabled: true,
++                dragSelectionImmediately,
+             },
+             selectionFromInput,
+         },
+@@ -54,6 +56,7 @@ function createHarness(
+     return {
+         doc,
+         changes,
++        runtime,
+         press(line: number) {
+             pressHandler({ point: { x: 0, y: 0 }, pointer, native: { line } });
+         },
+@@ -117,4 +120,29 @@ describe('DefaultUx host press selection', () => {
+ 
+         expect(harness.dragSelection()).toEqual(selectOne(blockAt(harness.doc, 1)));
+     });
++
++    it('drags the existing selection immediately when the host enables it', () => {
++        const harness = createHarness(undefined, true);
++        const selection = selectBlocks([blockAt(harness.doc, 1), blockAt(harness.doc, 3)]);
++        harness.runtime.setSelection(selection);
++
++        harness.press(3);
++        harness.move(1);
++
++        expect(harness.dragSelection()).toEqual(selection);
++        harness.release();
++    });
++
++    it('lets a short click still remove a selected block without starting a drag', () => {
++        const harness = createHarness(undefined, true);
++        const first = blockAt(harness.doc, 1);
++        const second = blockAt(harness.doc, 3);
++        harness.runtime.setSelection(selectBlocks([first, second]));
++
++        harness.press(1);
++        harness.release();
++
++        expect(harness.dragSelection()).toBeNull();
++        expect(harness.runtime.state).toMatchObject({ type: 'selecting', selection: { selection: selectOne(second) } });
++    });
+ });
+diff --git a/src/runtime/default-ux.ts b/src/runtime/default-ux.ts
+index 1fd2f89..5ee54d1 100644
+--- a/src/runtime/default-ux.ts
++++ b/src/runtime/default-ux.ts
+@@ -12,6 +12,7 @@ import {
+ import type { DragCancelReason } from '../pipeline/pipeline-types';
+ import type { RuntimeController } from './dragger-runtime';
+ import {
++    type DefaultUxConfig,
+     type Disposable,
+     type GestureConfig,
+     type InputSource,
+@@ -35,7 +36,7 @@ export type UxDeps = {
+     lineFromPoint: (point: Point) => number | null;
+     tabSize: number;
+     gestureConfig: () => GestureConfig;
+-    selectionFromInput?: (input: PressInput, anchorBlock: Block) => BlockSelection | null;
++    selectionFromInput?: DefaultUxConfig['selectionFromInput'];
+     scheduler: {
+         setTimer(callback: () => void, delayMs: number): TimerToken;
+         clearTimer(token: TimerToken): void;
+@@ -55,7 +56,7 @@ export type UxDeps = {
+ //
+ // while selecting:
+ //   press unselected → toggle-sweep (XOR base∩range as pointer moves)
+-//   press selected → long-press (max(dragArmMs, multiSelectMs)) then move = group drag
++//   press selected → move to drag the group after its configured arm delay
+ //   press selected short release → toggle that block off
+ //   press selected + move before long-press → toggle-sweep instead
+ export class DefaultUx implements Ux {
+@@ -136,50 +137,52 @@ export class DefaultUx implements Ux {
+ 
+         const cfg = this.cfg();
+         const sessionId = this.runtime().createSessionId();
+-        const suppliedSelection = this.deps.selectionFromInput?.(input, block) ?? null;
++        const supplied = this.deps.selectionFromInput?.(input, block) ?? null;
++        const selectOnPress = supplied !== null && 'selectOnPress' in supplied;
++        const suppliedSelection = selectOnPress ? supplied.selectOnPress : supplied;
+         const usesSuppliedSelection = suppliedSelection !== null && suppliedSelection.blocks.length > 0;
+         const selection = usesSuppliedSelection ? suppliedSelection : selectOne(block);
++        const activateSelection = selectOnPress && usesSuppliedSelection;
++        if (activateSelection) this.runtime().setSelection(selection);
++
+         const existing = this.currentSelection();
+-        const inSelecting =
+-            !usesSuppliedSelection && cfg.multiSelectEnabled && this.runtime().state.type === 'selecting';
+-        const selectedDragCandidate = inSelecting && existing !== null && hasBlock(existing, block);
+-
+-        if (inSelecting) {
+-            // Group-drag arm is independent of desktop dragArmMs=0.
+-            const groupArmMs = Math.max(cfg.dragArmMs, cfg.multiSelectMs);
+-            if (selectedDragCandidate) {
+-                const timer =
+-                    groupArmMs > 0
+-                        ? this.deps.scheduler.setTimer(
+-                              () => this.markSelectedDragReady(sessionId, input.pointer),
+-                              groupArmMs,
+-                          )
+-                        : null;
+-                this.pressSession = this.makeSession({
+-                    sessionId,
+-                    pointer: input.pointer,
+-                    start: input.point,
+-                    anchorBlock: block,
+-                    selection: existing!,
+-                    baseSelection: existing!,
+-                    ready: false,
+-                    selectedDragCandidate: true,
+-                    selectedDragReady: groupArmMs <= 0,
+-                    armTimer: timer,
+-                    multiSelectTimer: null,
+-                    releaseCapture: input.releaseCapture,
+-                });
+-                return;
+-            }
++        const canSweep = cfg.multiSelectEnabled && !usesSuppliedSelection;
++        const pressedSelectedBlock = existing !== null && !usesSuppliedSelection && hasBlock(existing, block);
++        if (existing && (activateSelection || (pressedSelectedBlock && (canSweep || cfg.dragSelectionImmediately)))) {
++            const groupArmMs = canSweep ? Math.max(cfg.dragArmMs, cfg.multiSelectMs) : 0;
++            const timer =
++                groupArmMs > 0
++                    ? this.deps.scheduler.setTimer(
++                          () => this.markSelectedDragReady(sessionId, input.pointer),
++                          groupArmMs,
++                      )
++                    : null;
++            this.pressSession = this.makeSession({
++                sessionId,
++                pointer: input.pointer,
++                start: input.point,
++                anchorBlock: block,
++                selection: existing,
++                baseSelection: existing,
++                ready: false,
++                selectedDragCandidate: true,
++                selectedDragReady: groupArmMs <= 0,
++                armTimer: timer,
++                multiSelectTimer: null,
++                releaseCapture: input.releaseCapture,
++            });
++            return;
++        }
+ 
++        if (existing && canSweep) {
+             // Unselected block while selecting → toggle-sweep from here.
+             this.pressSession = this.makeSession({
+                 sessionId,
+                 pointer: input.pointer,
+                 start: input.point,
+                 anchorBlock: block,
+-                selection: existing ?? selection,
+-                baseSelection: existing ?? { blocks: [] },
++                selection: existing,
++                baseSelection: existing,
+                 ready: false,
+                 selectedDragCandidate: false,
+                 selectedDragReady: false,
+@@ -193,7 +196,7 @@ export class DefaultUx implements Ux {
+ 
+         this.runtime().beginHold(sessionId, selection, input.pointer.type);
+ 
+-        if (cfg.multiSelectEnabled && !usesSuppliedSelection) {
++        if (canSweep) {
+             const multiMs = Math.max(0, cfg.multiSelectMs);
+             const armMs = Math.max(0, cfg.dragArmMs);
+             const multiSelectTimer =
+@@ -263,7 +266,7 @@ export class DefaultUx implements Ux {
+         const distance = distanceBetween(session.start, input.point);
+         const cfg = this.cfg();
+ 
+-        if (session.selectedDragReady) {
++        if (session.selectedDragReady || (session.selectedDragCandidate && cfg.dragSelectionImmediately)) {
+             if (distance < cfg.dragStartMoveThresholdPx) return;
+             const state = this.runtime().state;
+             if (state.type !== 'selecting' || state.selection.selection.blocks.length === 0) return;
+diff --git a/src/runtime/dragger-runtime-types.ts b/src/runtime/dragger-runtime-types.ts
+index f1a1dc7..1ea6948 100644
+--- a/src/runtime/dragger-runtime-types.ts
++++ b/src/runtime/dragger-runtime-types.ts
+@@ -74,6 +74,8 @@ export type InputSource = {
+ 
+ export type DocumentHost = {
+     getDoc(): Doc;
++    /** Source snapshot to use for this target. Null rejects an unsynchronized target. */
++    sourceForDrop?(target: Doc): Doc | null;
+ };
+ 
+ export type LocateHost = {
+@@ -111,7 +113,10 @@ export type GestureConfig = {
+     multiSelectMs: number;
+     dragStartMoveThresholdPx: number;
+     dragCancelMoveThresholdPx: number;
++    /** Enable long-press and toggle-sweep selection gestures. */
+     multiSelectEnabled: boolean;
++    /** Drag a selected handle without a second hold, including when sweep gestures are disabled. */
++    dragSelectionImmediately?: boolean;
+ };
+ 
+ export const DEFAULT_GESTURE_CONFIG: GestureConfig = {
+@@ -137,7 +142,11 @@ export type Ux = {
+ export type DefaultUxConfig = {
+     gesture?: Partial<GestureConfig> | (() => Partial<GestureConfig>);
+     modules?: readonly import('./ux-module').DefaultUxModule[];
+-    selectionFromInput?: (input: PressInput, anchorBlock: Block) => BlockSelection | null;
++    /** selectOnPress also leaves the blocks selected when the handle is clicked without moving. */
++    selectionFromInput?: (
++        input: PressInput,
++        anchorBlock: Block,
++    ) => BlockSelection | { selectOnPress: BlockSelection } | null;
+ };
+ 
+ export type PipelineResult = Change;
+@@ -148,6 +157,7 @@ export type RuntimeOptions = {
+     locate: LocateHost;
+     commit: CommitHost;
+     config: Config;
++    previewEdits?: boolean;
+     scheduler?: SchedulerHost;
+     ux?: UxFactory | DefaultUxConfig;
+     onChange?: (result: PipelineResult) => void;
+diff --git a/src/runtime/dragger-runtime.spec.ts b/src/runtime/dragger-runtime.spec.ts
+index 40c425a..cde7643 100644
+--- a/src/runtime/dragger-runtime.spec.ts
++++ b/src/runtime/dragger-runtime.spec.ts
+@@ -16,9 +16,10 @@ function deferred<T>() {
+     return { promise, resolve, reject };
+ }
+ 
+-function createRuntime(commit: CommitHost) {
++function createRuntime(commit: CommitHost, previewEdits = false) {
+     const sourceDoc = stringDoc('source\n\nkeep');
+     const targetDoc = stringDoc('target');
++    let targetLine = targetDoc.lines + 1;
+     const block = detectBlock(sourceDoc, 1, { tabSize: 4 });
+     if (!block) throw new Error('Missing source block');
+     const outputs: PipelineOutput[] = [];
+@@ -31,10 +32,11 @@ function createRuntime(commit: CommitHost) {
+         document: { getDoc: () => sourceDoc },
+         locate: {
+             sourceLineFromInput: () => 1,
+-            resolveDropPosition: () => ({ doc: targetDoc, line: targetDoc.lines + 1, parent: null }),
++            resolveDropPosition: () => ({ doc: targetDoc, line: targetLine, parent: null }),
+         },
+         commit,
+         config: { tabSize: 4, listIndentUnit: 4 },
++        previewEdits,
+         onChange: (change) => outputs.push(...change.outputs),
+     });
+     const point: Point = { x: 0, y: 0 };
+@@ -45,12 +47,39 @@ function createRuntime(commit: CommitHost) {
+     runtime.beginDrag(sessionId, selectOne(block), point, pointer, pointer.type);
+     return {
+         outputs,
++        preview: () => outputs.filter((output) => output.type === 'drag_over').at(-1)?.drop.edits,
++        scroll: () => { targetLine = 1; runtime.refreshPreview(); },
+         commit: () => runtime.commitDrop(sessionId, point, pointer, pointer.type),
+         cancel: () => runtime.cancel('pointer_cancelled', pointer.type),
+     };
+ }
+ 
+ describe('DraggerRuntime host commit', () => {
++    it('applies the same compiled edits that were previewed while dragging', () => {
++        const apply = vi.fn();
++        const harness = createRuntime({ apply }, true);
++
++        const preview = harness.preview();
++        expect(preview).toHaveLength(2);
++        expect(apply).not.toHaveBeenCalled();
++        expect(harness.commit()).toMatchObject({ kind: 'applied' });
++        expect(apply.mock.calls[0]?.[0]).toBe(preview);
++    });
++
++    it('updates the preview when scrolling changes the drop target with the pointer held still', () => {
++        const apply = vi.fn();
++        const harness = createRuntime({ apply }, true);
++        const first = harness.preview();
++
++        harness.scroll();
++        const updated = harness.preview();
++        expect(updated).toBeDefined();
++        expect(updated).not.toEqual(first);
++        expect(apply).not.toHaveBeenCalled();
++        harness.commit();
++        expect(apply.mock.calls[0]?.[0]).toBe(updated);
++    });
++
+     it('publishes dropped only after an asynchronous host commit resolves', async () => {
+         const gate = deferred<void>();
+         const apply = vi.fn(() => gate.promise);
+diff --git a/src/runtime/dragger-runtime.ts b/src/runtime/dragger-runtime.ts
+index 9106731..a09a534 100644
+--- a/src/runtime/dragger-runtime.ts
++++ b/src/runtime/dragger-runtime.ts
+@@ -1,7 +1,9 @@
+ import type { DropPosition } from '../domain/command/drop-position';
++import type { Doc } from '../domain/markdown/document-types';
+ import { type MoveResult, planMove } from '../domain/move/move-plan';
+ import type { BlockSelection } from '../domain/selection/block-selection';
+ import type { DocEdit } from '../domain/transaction/block-transaction';
++import { columnMoveTx } from '../domain/transaction/column-move';
+ import { moveTx } from '../domain/transaction/move-blocks';
+ import { DragPipeline } from '../pipeline/pipeline-reducer';
+ import type { DragCancelReason, DragDropSnapshot, DropResolution, PipelineState } from '../pipeline/pipeline-types';
+@@ -23,10 +25,33 @@ type ActiveDragSession = {
+     sessionId: string;
+     pointer: Pointer;
+     selection: BlockSelection;
++    sourceDoc: Doc;
+     position: DropPosition | null;
++    point: Point;
+     releaseCapture?: () => void;
++    prepared?: PreparedDrop;
+ };
+ 
++type PreparedDrop = {
++    sourceDoc: Doc;
++    config: ResolvedConfig;
++    snapshot: DragDropSnapshot & { edits?: DocEdit[] };
++};
++
++function samePosition(before: DropPosition | null, after: DropPosition | null): boolean {
++    if (before === after) return true;
++    return before !== null && after !== null &&
++        before.doc === after.doc && before.line === after.line &&
++        before.columns?.index === after.columns?.index &&
++        before.columns?.inside === after.columns?.inside &&
++        before.columns?.returnSlot === after.columns?.returnSlot &&
++        before.columns?.target.lines.startLine === after.columns?.target.lines.startLine &&
++        before.columns?.target.lines.endLine === after.columns?.target.lines.endLine &&
++        before.parent?.type === after.parent?.type &&
++        before.parent?.lines.startLine === after.parent?.lines.startLine &&
++        before.parent?.lines.endLine === after.parent?.lines.endLine;
++}
++
+ /**
+  * Protocol for UX layers. Selection is a finished BlockSelection —
+  * multi-select construction stays in DefaultUx / host.
+@@ -135,12 +160,14 @@ export class DraggerRuntime implements RuntimeController {
+         if (this.isCommitPending()) return;
+         this.endDragSession();
+         const position = this.resolvePosition(point, selection);
+-        this.activeDragSession = { sessionId, pointer, selection, position, releaseCapture };
++        const sourceDoc = this.options.document.getDoc();
++        const drag: ActiveDragSession = { sessionId, pointer, selection, sourceDoc, position, point, releaseCapture };
++        this.activeDragSession = drag;
+         this.pipeline.enter({
+             type: 'drag_start',
+             sessionId,
+-            drop: this.buildDropSnapshot(selection, position),
+-            sourceDoc: this.options.document.getDoc(),
++            drop: this.buildDropSnapshot(drag, pointerType),
++            sourceDoc,
+             pointerType,
+         });
+     }
+@@ -148,11 +175,26 @@ export class DraggerRuntime implements RuntimeController {
+     moveDrag(sessionId: string, point: Point, pointer: Pointer, pointerType: string | null): void {
+         const drag = this.activeDragSession;
+         if (!drag || drag.sessionId !== sessionId || !samePointer(drag.pointer, pointer)) return;
++        drag.point = point;
+         drag.position = this.resolvePosition(point, drag.selection);
++        this.publishDragOver(drag, pointerType);
++    }
++
++    /** A scroll can move the drop target even when the pointer is stationary. */
++    refreshPreview(): void {
++        const drag = this.activeDragSession;
++        if (!this.options.previewEdits || !drag || drag.pointer.type === 'touch' || this.isCommitPending()) return;
++        const position = this.resolvePosition(drag.point, drag.selection);
++        if (samePosition(position, drag.position) && drag.prepared?.sourceDoc === this.options.document.getDoc()) return;
++        drag.position = position;
++        this.publishDragOver(drag, drag.pointer.type);
++    }
++
++    private publishDragOver(drag: ActiveDragSession, pointerType: string | null): void {
+         this.pipeline.enter({
+             type: 'drag_over',
+             sessionId: drag.sessionId,
+-            drop: this.buildDropSnapshot(drag.selection, drag.position),
++            drop: this.buildDropSnapshot(drag, pointerType),
+             pointerType,
+         });
+     }
+@@ -168,33 +210,18 @@ export class DraggerRuntime implements RuntimeController {
+         if (!drag || drag.sessionId !== sessionId || !samePointer(drag.pointer, pointer)) return;
+ 
+         drag.position = this.resolvePosition(point, drag.selection);
+-        const dropSnapshot = this.buildDropSnapshot(drag.selection, drag.position);
+-        const planned = this.plan(drag.selection, drag.position);
+-
+-        if (planned.type !== 'ok' || !drag.position) {
++        const { edits: plannedEdits, ...dropSnapshot } = this.prepareDrop(drag);
++        if (!plannedEdits) {
+             this.pipeline.enter({
+                 type: 'drop',
+                 sessionId: drag.sessionId,
+-                resolution: this.cancelDrop(dropSnapshot, planned.type === 'ok' ? 'no_target' : planned.reason),
++                resolution: this.cancelDrop(dropSnapshot, dropSnapshot.rejectReason ?? 'commit_failed'),
+                 pointerType,
+             });
+             this.endDragSession();
+             return { kind: 'rejected' };
+         }
+ 
+-        const edits = moveTx({ sourceDoc: this.options.document.getDoc(), plan: planned.value });
+-        if (!Array.isArray(edits)) {
+-            this.pipeline.enter({
+-                type: 'drop',
+-                sessionId: drag.sessionId,
+-                resolution: this.cancelDrop(dropSnapshot, edits.reason),
+-                pointerType,
+-            });
+-            this.endDragSession();
+-            return { kind: 'rejected' };
+-        }
+-
+-        const plannedEdits = edits as DocEdit[];
+         try {
+             const application = this.options.commit.apply?.(plannedEdits);
+             if (isPromiseLike(application)) {
+@@ -300,32 +327,79 @@ export class DraggerRuntime implements RuntimeController {
+             doc,
+             line,
+             parent: position.parent,
++            columns: position.columns,
+         };
+     }
+ 
+-    private plan(selection: BlockSelection, position: DropPosition | null): MoveResult {
+-        if (position === null) return { type: 'reject', reason: 'no_target' };
+-        const { tabSize, listIndentUnit } = this.config();
++    private plan(
++        selection: BlockSelection,
++        position: DropPosition | null,
++        sourceDoc: Doc | null,
++        config = this.config(),
++    ): MoveResult {
++        if (position === null || sourceDoc === null) return { type: 'reject', reason: 'no_target' };
+         return planMove({
+-            sourceDoc: this.options.document.getDoc(),
++            sourceDoc,
+             selection,
+             position,
+-            tabSize,
+-            indentUnit: listIndentUnit,
++            tabSize: config.tabSize,
++            indentUnit: config.listIndentUnit,
+         });
+     }
+ 
+-    private buildDropSnapshot(selection: BlockSelection, position: DropPosition | null): DragDropSnapshot {
+-        return {
+-            position,
+-            rejectReason: position === null ? 'no_target' : this.dropRejectReason(selection, position),
+-        };
++    private sourceForDrop(position: DropPosition | null, sourceDoc: Doc): Doc | null {
++        const resolve = this.options.document.sourceForDrop;
++        return position && resolve ? resolve(position.doc) : sourceDoc;
++    }
++
++    private buildDropSnapshot(drag: ActiveDragSession, pointerType: string | null): DragDropSnapshot {
++        if (this.options.previewEdits && pointerType !== 'touch') return this.prepareDrop(drag);
++        if (drag.position?.columns || drag.selection.blocks[0]?.columnIndex !== undefined) {
++            const { edits: _, ...snapshot } = this.prepareDrop(drag);
++            return snapshot;
++        }
++        const source = this.sourceForDrop(drag.position, this.options.document.getDoc());
++        const planned = this.plan(drag.selection, drag.position, source);
++        return { position: drag.position, rejectReason: planned.type === 'ok' ? null : planned.reason };
+     }
+ 
+-    private dropRejectReason(selection: BlockSelection, position: DropPosition): DragCancelReason | null {
+-        const planned = this.plan(selection, position);
+-        if (planned.type === 'ok') return null;
+-        return planned.reason;
++    private prepareDrop(drag: ActiveDragSession): PreparedDrop['snapshot'] {
++        const sourceDoc = this.options.document.getDoc();
++        const config = this.config();
++        const { position, prepared } = drag;
++        if (
++            prepared?.sourceDoc === sourceDoc &&
++            prepared.config.tabSize === config.tabSize &&
++            prepared.config.listIndentUnit === config.listIndentUnit &&
++            samePosition(prepared.snapshot.position, position)
++        ) {
++            return prepared.snapshot;
++        }
++
++        const source = this.sourceForDrop(position, sourceDoc);
++        let edits: ReturnType<typeof moveTx>;
++        if (!source) {
++            edits = { type: 'reject', reason: 'no_target' };
++        } else if (position && (position.columns || drag.selection.blocks[0]?.columnIndex !== undefined)) {
++            edits =
++                drag.sourceDoc === sourceDoc
++                    ? columnMoveTx({
++                          sourceDoc: source,
++                          selection: drag.selection,
++                          position,
++                          tabSize: config.tabSize,
++                          indentUnit: config.listIndentUnit,
++                      })
++                    : { type: 'reject', reason: 'container_policy' };
++        } else {
++            const planned = this.plan(drag.selection, position, source, config);
++            edits = planned.type === 'ok' ? moveTx({ sourceDoc: source, plan: planned.value }) : planned;
++        }
++        const snapshot = Array.isArray(edits)
++            ? { position, rejectReason: null, edits }
++            : { position, rejectReason: edits.reason };
++        drag.prepared = { sourceDoc, config, snapshot };
++        return snapshot;
+     }
+ 
+     private cancelDrop(drop: DragDropSnapshot, reason: DragCancelReason): DropResolution {

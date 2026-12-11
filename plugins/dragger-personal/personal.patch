@@ -1,0 +1,3505 @@
+diff --git a/manifest.json b/manifest.json
+index 5539b56..46f9fda 100644
+--- a/manifest.json
++++ b/manifest.json
+@@ -1,10 +1,10 @@
+ {
+-    "id": "dragger",
+-    "name": "Dragger",
+-    "version": "2.1.1",
++    "id": "dragger-personal",
++    "name": "Dragger（个人版）",
++    "version": "2.3.22",
+     "minAppVersion": "1.13.0",
+-    "description": "Drag and drop any block (paragraphs, headings, lists, etc.) to rearrange content like Notion.",
+-    "author": "Ariestar",
+-    "authorUrl": "https://github.com/Ariestar",
++    "description": "拖动笔记中的内容块，实时预览排序、缩进和并排分栏。",
++    "author": "hhhynnn",
++    "authorUrl": "https://github.com/hhhynnn",
+     "isDesktopOnly": false
+ }
+diff --git a/src/platform/codemirror/cross-window.spec.ts b/src/platform/codemirror/cross-window.spec.ts
+index 2cbdc38..e72eb9b 100644
+--- a/src/platform/codemirror/cross-window.spec.ts
++++ b/src/platform/codemirror/cross-window.spec.ts
+@@ -15,7 +15,6 @@ const host: ObsidianDraggerHost = {
+     settings: {
+         ...DEFAULT_SETTINGS,
+         enableMultiLineSelection: true,
+-        mouseRangeSelectLongPressMs: 700,
+         mobileDragLongPressMs: 200,
+         autoScrollEdgeZonePx: 40,
+         autoScrollMaxSpeedPx: 12,
+diff --git a/src/platform/codemirror/drag-paint.spec.ts b/src/platform/codemirror/drag-paint.spec.ts
+index 760f370..a3f3010 100644
+--- a/src/platform/codemirror/drag-paint.spec.ts
++++ b/src/platform/codemirror/drag-paint.spec.ts
+@@ -1,16 +1,36 @@
+ // @vitest-environment jsdom
+-import { EditorState } from '@codemirror/state';
++import { EditorState, StateEffect } from '@codemirror/state';
+ import { EditorView } from '@codemirror/view';
+-import { describe, expect, it } from 'vitest';
++import { dragTransitionEffect } from 'md-dragger/adapter/codemirror';
++import { BlockType, formatColumns, readColumnsAt } from 'md-dragger/domain';
++import { type App, editorInfoField, type MarkdownView } from 'obsidian';
++import { describe, expect, it, vi } from 'vitest';
+ import { dragHandleExtension, type ObsidianDraggerHost } from './obsidian-dragger';
+ import { DEFAULT_SETTINGS } from '../../plugin/settings-types';
++import { DRAGGING_BODY_CLASS } from '../../shared/dom-selectors';
++
++vi.mock('obsidian', async () => {
++    const { StateField } = await import('@codemirror/state');
++    return {
++        Component: class { load() {} unload() {} },
++        MarkdownRenderChild: class {},
++        MarkdownRenderer: {
++            async render(_app: App, markdown: string, element: HTMLElement) {
++                element.textContent = markdown;
++            },
++        },
++        Modal: class {},
++        editorInfoField: StateField.define({ create: () => null, update: value => value }),
++    };
++});
++
++vi.mock('../../plugin/block-type-menu', () => ({ openBlockTypeMenu: vi.fn() }));
+ 
+ function mockPlugin(): ObsidianDraggerHost {
+     return {
+         settings: {
+             ...DEFAULT_SETTINGS,
+             enableMultiLineSelection: true,
+-            mouseRangeSelectLongPressMs: 700,
+             mobileDragLongPressMs: 200,
+             autoScrollEdgeZonePx: 40,
+             autoScrollMaxSpeedPx: 12,
+@@ -23,9 +43,8 @@ function mockPlugin(): ObsidianDraggerHost {
+     };
+ }
+ 
+-function makeView(doc: string, settingsOverrides?: Partial<ObsidianDraggerHost['settings']>): EditorView {
++function makeView(doc: string): EditorView {
+     const plugin = mockPlugin();
+-    if (settingsOverrides) plugin.settings = { ...plugin.settings, ...settingsOverrides };
+     const parent = document.createElement('div');
+     document.body.appendChild(parent);
+     return new EditorView({
+@@ -47,6 +66,7 @@ function pointer(type: string, x: number, y: number): PointerEvent {
+ }
+ 
+ const nextFrame = () => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
++const horizontalGuide = '.md-dragger-drop-seam, .d-reorder-drop-line';
+ 
+ /** Mirrors Obsidian's Live Preview table DOM: the rendered table is a block
+  * widget (`cm-table-widget`); a focused cell hosts the nested cell editor
+@@ -116,6 +136,205 @@ describe('platform/codemirror nested table-cell editor', () => {
+ });
+ 
+ describe('platform/codemirror drag paint', () => {
++    it('projects an extracted column as one Markdown fragment and highlights only the moved text', async () => {
++        const remaining = '### Left\n\n- Stays here';
++        const extracted = '### Right\n\n1. **Moves out**\n\n| Key | Value |\n| --- | --- |\n| A | B |';
++        const initial = formatColumns([
++            { weight: 1, markdown: remaining },
++            { weight: 1, markdown: extracted },
++        ]) + '\n\nfooter';
++        const parent = document.body.appendChild(document.createElement('div'));
++        parent.className = 'is-live-preview';
++        const view = new EditorView({
++            parent,
++            state: EditorState.create({ doc: initial, extensions: dragHandleExtension({ ...mockPlugin(), app: {} as App }) }),
++        });
++        try {
++            vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(600);
++            vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 40, 700, 560));
++            const { doc } = view.state;
++            const layout = readColumnsAt(doc, 1)!;
++            view.dispatch({
++                effects: dragTransitionEffect.of({ outputs: [{
++                    type: 'drag_over', sourceDoc: doc, pointerType: 'mouse',
++                    selection: { blocks: [{
++                        type: BlockType.CodeBlock, lines: { startLine: 1, endLine: layout.endLine }, columnIndex: 1,
++                    }] },
++                    drop: { position: { doc, line: 1, parent: null }, edits: [{
++                        doc, changes: [{ from: layout.from, to: layout.to, insert: extracted + '\n\n' + remaining }],
++                    }] },
++                }] }),
++            });
++            await nextFrame();
++
++            const preview = view.dom.querySelector('.d-live-preview-flow')!;
++            const fragments = Array.from(preview.querySelectorAll('.d-live-preview-markdown'));
++            expect(fragments.map(element => element.textContent)).toEqual([extracted, remaining]);
++            expect(fragments.filter(element => element.classList.contains('d-live-preview-highlight'))).toEqual([fragments[0]]);
++            expect(view.state.doc.toString()).toBe(initial);
++        } finally {
++            view.destroy();
++            parent.remove();
++        }
++    });
++
++    it('writes one table move when two panes edit the same note', async () => {
++        const fence = '```dreamtable';
++        const initial = [fence, 'rows:', '  - ["sample"]', '```', '', 'destination', ''].join('\n');
++        const editorInfo = { file: { path: 'table-note.md' } } as MarkdownView;
++        const extensions = [
++            dragHandleExtension({ ...mockPlugin(), app: {} as App }),
++            editorInfoField.init(() => editorInfo),
++        ];
++        const parent = document.createElement('div');
++        document.body.append(parent);
++        const source = new EditorView({ state: EditorState.create({ doc: initial, extensions }), parent });
++        const target = new EditorView({
++            state: EditorState.create({ doc: initial, extensions }),
++            parent,
++            dispatchTransactions(transactions, view) {
++                view.update(transactions);
++                // Obsidian synchronizes the other pane as soon as this one is written.
++                if (transactions.some(tr => tr.docChanged)) {
++                    source.dispatch({ changes: { from: 0, to: source.state.doc.length, insert: view.state.doc.toString() } });
++                }
++            },
++        });
++        const hitTest = vi.spyOn(document, 'elementFromPoint').mockImplementation(x => x > 700 ? target.contentDOM : source.contentDOM);
++        try {
++            expect(source.state.doc).not.toBe(target.state.doc);
++            for (const [view, x] of [[source, 0], [target, 700]] as const) {
++                vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(x, 0, 700, 600));
++                vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(x, 0, 700, 600));
++                vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(600);
++                vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(x + 80, 100, 540, 500));
++            }
++            vi.spyOn(target, 'posAtCoords').mockImplementation(() => target.state.doc.line(6).from);
++            await nextFrame();
++            source.dom.querySelector('.md-dragger-handle[data-block-start="1"]')!.dispatchEvent(pointer('pointerdown', 65, 120));
++            window.dispatchEvent(pointer('pointermove', 1050, 260));
++            await nextFrame();
++
++            const preview = target.dom.querySelector('.d-live-preview-flow')?.textContent;
++            expect(preview?.split(fence)).toHaveLength(2);
++            expect(preview?.startsWith('destination')).toBe(true);
++            expect(source.state.doc.toString()).toBe(initial);
++            window.dispatchEvent(pointer('pointerup', 1050, 260));
++            await nextFrame();
++
++            const result = target.state.doc.toString();
++            expect(source.state.doc.toString()).toBe(result);
++            expect(result.split(fence)).toHaveLength(2);
++            expect(result.trimStart().startsWith('destination')).toBe(true);
++        } finally {
++            hitTest.mockRestore();
++            target.destroy();
++            source.destroy();
++            parent.remove();
++        }
++    });
++
++    it('previews a side-by-side drop in the body and keeps the guide on the divider', async () => {
++        const initial = 'source\n\nalpha\n\nbeta';
++        const parent = document.createElement('div');
++        parent.className = 'is-live-preview';
++        document.body.append(parent);
++        const view = new EditorView({
++            state: EditorState.create({ doc: initial, extensions: dragHandleExtension({ ...mockPlugin(), app: {} as App }) }),
++            parent,
++        });
++        const hitTest = vi.spyOn(document, 'elementFromPoint').mockReturnValue(view.contentDOM);
++        try {
++            vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1000, 600));
++            vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 1000, 600));
++            vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(600);
++            vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 100, 600, 500));
++            vi.spyOn(view, 'posAtCoords').mockImplementation(point =>
++                view.state.doc.line(point.y >= 200 || point.x < 500 ? 5 : 1).from,
++            );
++            await nextFrame();
++
++            const handle = view.dom.querySelector('.md-dragger-handle[data-block-start="1"]')!;
++            handle.dispatchEvent(pointer('pointerdown', 190, 150));
++            window.dispatchEvent(pointer('pointermove', 240, 240));
++            await nextFrame();
++            const flow = view.dom.querySelector('.d-live-preview-flow')!;
++            const alpha = [...flow.children].find(row => row.textContent === 'alpha')!;
++            // The animated row has moved over the real source block.
++            vi.spyOn(alpha, 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 140, 600, 20));
++            window.dispatchEvent(pointer('pointermove', 399, 150));
++            await nextFrame();
++            expect(view.dom.querySelector('.d-columns-drop-line')).toBeNull();
++            expect(view.dom.querySelector('.d-live-preview .d-columns-pending')).toBeNull();
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++
++            window.dispatchEvent(pointer('pointermove', 401, 150));
++            await nextFrame();
++            expect([...view.dom.querySelectorAll('.d-live-preview .d-columns-pane')].map(pane => pane.textContent))
++                .toEqual(['alpha', 'source']);
++            const embed = flow.querySelector('.d-columns-pending.cm-embed-block.markdown-rendered');
++            expect(embed?.querySelectorAll('.block-language-columns > .d-columns-grid > .d-columns-pane > .d-columns-markdown'))
++                .toHaveLength(2);
++            expect(embed?.classList.contains('d-live-preview-highlight')).toBe(false);
++            const guide = view.dom.querySelector<HTMLElement>('.d-columns-drop-line:not(.is-invalid)');
++            expect(guide?.style.left).toBe('500px');
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++
++            window.dispatchEvent(pointer('pointermove', 900, 152));
++            await nextFrame();
++            expect(view.state.doc.toString()).toBe(initial);
++            expect([...view.dom.querySelectorAll('.d-live-preview .d-columns-pane')].map(pane => pane.textContent))
++                .toEqual(['alpha', 'source']);
++            window.dispatchEvent(pointer('pointerup', 401, 152));
++            await nextFrame();
++            const { doc } = view.state;
++            const opening = doc.toString().split('\n').findIndex(row => row === '```columns') + 1;
++            expect(opening).toBeGreaterThan(0);
++            expect(readColumnsAt(doc, opening)?.columns.map(column => column.markdown)).toEqual(['alpha', 'source']);
++        } finally {
++            hitTest.mockRestore();
++            view.destroy();
++            parent.remove();
++        }
++    });
++
++    it('keeps the wrapping width and starts the preview below the note header', async () => {
++        const view = makeView('first\n\nsecond');
++        try {
++            view.dispatch({ effects: StateEffect.appendConfig.of(EditorView.lineWrapping) });
++            vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 900, 580));
++            vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(580);
++            vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 100, 700, 500));
++            view.contentDOM.style.whiteSpace = 'break-spaces';
++            view.contentDOM.style.overflowWrap = 'anywhere';
++            const { doc } = view.state;
++            view.dispatch({
++                effects: dragTransitionEffect.of({ outputs: [{
++                    type: 'drag_over',
++                    sourceDoc: doc,
++                    selection: { blocks: [] },
++                    drop: { position: null, edits: [{ doc, changes: [{ from: 0, to: 5, insert: 'next' }] }] },
++                    pointerType: 'mouse',
++                }] }),
++            });
++            await nextFrame();
++
++            const layer = view.dom.querySelector<HTMLElement>('.d-live-preview');
++            const flow = layer?.querySelector<HTMLElement>('.d-live-preview-flow');
++            expect(layer?.style.top).toBe('100px');
++            expect(flow?.style.width).toBe('700px');
++            expect(flow?.classList.contains('cm-lineWrapping')).toBe(true);
++            expect(flow?.style.whiteSpace).toBe('break-spaces');
++            expect(flow?.style.overflowWrap).toBe('anywhere');
++            expect(view.state.doc).toBe(doc);
++        } finally {
++            view.destroy();
++        }
++    });
++
+     it('highlights the source rows while dragging a plain document', async () => {
+         const view = makeView('plain paragraph\nanother line');
+         await nextFrame();
+@@ -154,11 +373,65 @@ describe('platform/codemirror drag paint', () => {
+         view.destroy();
+     });
+ 
+-    it('paints a rejected in-place seam as a grey indicator widget', async () => {
+-        // List rows resolve a drop position in jsdom without DOM measurement
+-        // (the list branch of lineBand uses the indent step, not coordsAtPos),
+-        // so hovering back over the source row yields a real in-place seam.
++    it('updates the table projection at each drop target without a desktop horizontal guide', async () => {
++        const fence = '```dreamtable';
++        const table = [fence, 'rows:', '  - ["sample"]', '```'].join('\n');
++        const initial = [table, '', 'first target', '', 'second target', ''].join('\n');
++        const view = makeView(initial);
++        try {
++            vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(600);
++            vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 40, 700, 500));
++            const { doc } = view.state;
++            vi.spyOn(view, 'documentTop', 'get').mockReturnValue(40);
++            const lineBlockAt = view.lineBlockAt.bind(view);
++            vi.spyOn(view, 'lineBlockAt').mockImplementation(position => {
++                const block = lineBlockAt(position);
++                const top = (doc.lineAt(position).number - 1) * 20;
++                return Object.assign(Object.create(block), { top, height: 20 });
++            });
++            const showDrop = (line: number) => {
++                const insertAt = doc.line(line).from;
++                view.dispatch({
++                    effects: dragTransitionEffect.of({ outputs: [{
++                        type: 'drag_over', sourceDoc: doc, selection: { blocks: [] }, pointerType: 'mouse',
++                        drop: { position: { doc, line, parent: null }, edits: [{
++                            doc,
++                            changes: [
++                                { from: 0, to: doc.line(6).from, insert: '' },
++                                { from: insertAt, to: insertAt, insert: table + '\n\n' },
++                            ],
++                        }] },
++                    }] }),
++                });
++            };
++            const projected = () => view.dom.querySelector('.d-live-preview-flow')?.textContent ?? '';
++            showDrop(7);
++            await nextFrame();
++            expect(projected()).toContain(fence);
++            expect(projected().indexOf(fence)).toBeLessThan(projected().indexOf('second target'));
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++
++            showDrop(9);
++            await nextFrame();
++            expect(projected()).toContain(fence);
++            expect(projected().indexOf(fence)).toBeGreaterThan(projected().indexOf('second target'));
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++            expect(view.state.doc.toString()).toBe(initial);
++
++            view.dispatch({ effects: dragTransitionEffect.of({ outputs: [{ type: 'terminal', reason: 'cancel' }] }) });
++            await nextFrame();
++            expect(view.dom.querySelector('.d-live-preview')).toBeNull();
++        } finally {
++            view.destroy();
++        }
++    });
++
++    it('hides the desktop horizontal guide even for a rejected in-place drop', async () => {
+         const view = makeView('- item one\n- item two');
++        vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -20, 700, 600));
++        vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 700, 600));
+         await nextFrame();
+ 
+         const handle = view.dom.querySelector<HTMLElement>('.md-dragger-handle');
+@@ -172,43 +445,259 @@ describe('platform/codemirror drag paint', () => {
+         window.dispatchEvent(pointer('pointermove', 0, 0));
+         await nextFrame();
+ 
+-        // The seam row carries the line decoration, marked grey (invalid).
+-        const row = view.dom.querySelector<HTMLElement>('.cm-line.md-dragger-drop-seam');
+-        expect(row).not.toBeNull();
+-        expect(row?.classList.contains('is-invalid')).toBe(true);
+-        // The x-offset CSS variables are refilled on every drag_over, not
+-        // only on geometry changes.
+-        expect(view.dom.style.getPropertyValue('--d-seam-left')).not.toBe('');
++        expect(view.dom.querySelector(horizontalGuide)).toBeNull();
+         view.destroy();
+     });
+ 
+-    it('clears the source highlight when pressing non-block space after a long-press multi-select', async () => {
+-        // Short long-press so the range sweep (selecting) arms quickly.
+-        const view = makeView('- item one\n- item two\n- item three', { mouseRangeSelectLongPressMs: 10 });
+-        await nextFrame();
++    it('keeps the invalid horizontal guide on mobile, where there is no reorder projection', () => {
++        const view = new EditorView({
++            doc: '- item one\n- item two',
++            extensions: dragHandleExtension({ ...mockPlugin(), isMobilePlatform: () => true }),
++            parent: document.body,
++        });
++        try {
++            const { doc } = view.state;
++            view.dispatch({
++                effects: dragTransitionEffect.of({ outputs: [{
++                    type: 'drag_over', sourceDoc: doc, selection: { blocks: [] }, pointerType: 'touch',
++                    drop: { position: { doc, line: 1, parent: null }, rejectReason: 'self_range_blocked' },
++                }] }),
++            });
++            expect(view.dom.querySelector('.md-dragger-drop-seam-top.is-invalid')).not.toBeNull();
++        } finally {
++            view.destroy();
++        }
++    });
+ 
+-        const handle = view.dom.querySelector<HTMLElement>('.md-dragger-handle');
+-        expect(handle).not.toBeNull();
+-        if (!handle) return;
++    it.each([
++        { gesture: 'short press', mobile: false, delay: 0 },
++        { gesture: 'desktop long press', mobile: false, delay: 2500 },
++        { gesture: 'mobile long press', mobile: true, delay: 2500 },
++    ])('drags only the handle block after a $gesture without a text selection', async ({ mobile, delay }) => {
++        const doc = '- item one\n- item two';
++        const view = new EditorView({
++            doc,
++            extensions: dragHandleExtension({ ...mockPlugin(), isMobilePlatform: () => mobile }),
++            parent: document.body,
++        });
++        try {
++            await nextFrame();
++            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
++            const isDragging = () => document.body.classList.contains(DRAGGING_BODY_CLASS);
++            const highlighted = () => [...view.contentDOM.querySelectorAll('.md-dragger-drag-source')]
++                .map(node => node.textContent);
++            view.dom.querySelector('.md-dragger-handle')!.dispatchEvent(pointer('pointerdown', 0, 0));
++            window.dispatchEvent(pointer('pointermove', 0, 3));
++            vi.advanceTimersByTime(delay);
++            expect(isDragging()).toBe(false);
++            expect(highlighted()).toEqual([]);
++
++            window.dispatchEvent(pointer('pointermove', 0, 9));
++            expect(isDragging()).toBe(true);
++            expect(highlighted()).toEqual(['- item one']);
++            expect(view.state.doc.toString()).toBe(doc);
++        } finally {
++            view.destroy();
++            vi.useRealTimers();
++        }
++    });
+ 
+-        // Long-press the handle → range sweep enters 'selecting' → the
+-        // selection highlight is painted.
+-        handle.dispatchEvent(pointer('pointerdown', 0, 0));
+-        await new Promise((resolve) => window.setTimeout(resolve, 40));
+-        await nextFrame();
+-        expect(view.dom.querySelectorAll('.cm-line.md-dragger-drag-source').length).toBeGreaterThan(0);
++    it('clears the converted selection when pressing non-block space', async () => {
++        const view = makeView('- item one\n- item two\n- item three');
++        const parent = view.dom.parentElement;
++        try {
++            await nextFrame();
++            const { doc } = view.state;
++            view.dispatch({ selection: { anchor: 0, head: doc.line(2).to } });
++            view.dom.querySelector('.md-dragger-handle')!.dispatchEvent(pointer('pointerdown', 0, 0));
++            window.dispatchEvent(pointer('pointerup', 0, 0));
++            expect(view.dom.querySelectorAll('.cm-line.md-dragger-drag-source')).toHaveLength(2);
++
++            view.dom.dispatchEvent(pointer('pointerdown', 400, 400));
++            expect(view.dom.querySelectorAll('.cm-line.md-dragger-drag-source')).toHaveLength(0);
++        } finally {
++            view.destroy();
++            parent?.remove();
++        }
++    });
+ 
+-        // Release without dragging: the multi-select (and its highlight) stays.
+-        window.dispatchEvent(pointer('pointerup', 0, 0));
+-        await nextFrame();
+-        expect(view.dom.querySelectorAll('.cm-line.md-dragger-drag-source').length).toBeGreaterThan(0);
++    it.each([
++        { gesture: 'click, then drag', handleLine: 1, clickFirst: true, grouped: true },
++        { gesture: 'drag directly', handleLine: 3, clickFirst: false, grouped: true },
++        { gesture: 'drag outside the native selection', handleLine: 4, clickFirst: false, grouped: false },
++        { gesture: 'drag outside the converted selection', handleLine: 4, clickFirst: true, grouped: false },
++    ])('uses the correct drag source after holding the handle for $gesture', async ({ handleLine, clickFirst, grouped }) => {
++        const initial = 'first contact\n\nsecond contact\noutside the selection';
++        const view = makeView(initial);
++        const parent = view.dom.parentElement;
++        try {
++            await nextFrame();
++            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
++            const { doc } = view.state;
++            view.focus();
++            expect(view.hasFocus).toBe(true);
++            // Select backwards, ending at the start of the unselected row.
++            view.dispatch({ selection: { anchor: doc.line(4).from, head: doc.line(1).from + 3 } });
++            const handle = (line: number) => view.dom.querySelector('.md-dragger-handle[data-block-start="' + line + '"]')!;
++            const highlighted = () => [...view.contentDOM.querySelectorAll('.md-dragger-drag-source')]
++                .map(node => node.textContent);
++            const group = ['first contact', '', 'second contact'];
++            const isDragging = () => document.body.classList.contains(DRAGGING_BODY_CLASS);
++
++            if (clickFirst) {
++                handle(3).dispatchEvent(pointer('pointerdown', 0, 0));
++                window.dispatchEvent(pointer('pointerup', 0, 0));
++                expect(isDragging()).toBe(false);
++                expect(highlighted()).toEqual(group);
++                expect(handle(1).classList.contains('is-group-handle')).toBe(true);
++                expect(view.hasFocus).toBe(false);
++                expect(view.state.doc.toString()).toBe(initial);
++            }
++
++            handle(handleLine).dispatchEvent(pointer('pointerdown', 0, 0));
++            vi.advanceTimersByTime(2500);
++            window.dispatchEvent(pointer('pointermove', 0, 8));
++            expect(isDragging()).toBe(true);
++            expect(highlighted()).toEqual(grouped ? group : ['outside the selection']);
++            if (grouped) {
++                expect(view.state.selection.main.empty).toBe(true);
++                expect(view.hasFocus).toBe(false);
++            }
++
++            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
++            expect(highlighted()).toEqual([]);
++            expect(view.state.doc.toString()).toBe(initial);
++        } finally {
++            view.destroy();
++            parent?.remove();
++            vi.useRealTimers();
++        }
++    });
+ 
+-        // Press on non-block space (editor background, not a handle) must
+-        // clear the pending selection and its highlight.
+-        view.dom.dispatchEvent(pointer('pointerdown', 400, 400));
+-        await nextFrame();
+-        expect(view.dom.querySelectorAll('.cm-line.md-dragger-drag-source').length).toBe(0);
+-        view.destroy();
++    it('clears converted blocks when an edit changes their line positions', async () => {
++        const view = makeView('above\nfirst\nsecond');
++        const parent = view.dom.parentElement;
++        try {
++            await nextFrame();
++            const { doc } = view.state;
++            view.dispatch({ selection: { anchor: doc.line(2).from, head: doc.line(3).to } });
++            view.dom.querySelector('.md-dragger-handle[data-block-start="2"]')!.dispatchEvent(pointer('pointerdown', 0, 0));
++            window.dispatchEvent(pointer('pointerup', 0, 0));
++            expect(view.dom.querySelectorAll('.md-dragger-drag-source')).toHaveLength(2);
++
++            view.dispatch({ changes: { from: 0, insert: 'new row\n' } });
++            await Promise.resolve();
++            expect(view.dom.querySelectorAll('.md-dragger-drag-source')).toHaveLength(0);
++        } finally {
++            view.destroy();
++            parent?.remove();
++        }
++    });
++
++    it('clears a text selection that returns while dragging across the original rows', async () => {
++        const view = makeView('above\nfirst selected row\nsecond selected row\nbelow');
++        const parent = view.dom.parentElement;
++        try {
++            await nextFrame();
++            const { doc } = view.state;
++            const from = doc.line(2).from + 1;
++            const to = doc.line(3).to - 1;
++            const nativeSelection = document.getSelection()!;
++            const restoreTextRange = () => {
++                view.focus();
++                const start = view.domAtPos(from);
++                const end = view.domAtPos(to);
++                nativeSelection.setBaseAndExtent(start.node, start.offset, end.node, end.offset);
++                expect(nativeSelection.isCollapsed).toBe(false);
++                document.dispatchEvent(new Event('selectionchange'));
++            };
++            const selectionStart = () => {
++                const event = new Event('selectstart', { bubbles: true, cancelable: true });
++                view.contentDOM.dispatchEvent(event);
++                return event.defaultPrevented;
++            };
++
++            view.focus();
++            view.dispatch({ selection: { anchor: from, head: to } });
++            view.dom.querySelector('.md-dragger-handle[data-block-start="2"]')!.dispatchEvent(pointer('pointerdown', 0, 0));
++            window.dispatchEvent(pointer('pointermove', 70, 0));
++            expect(document.body.classList.contains(DRAGGING_BODY_CLASS)).toBe(true);
++            expect(view.contentDOM.querySelectorAll('.md-dragger-drag-source')).toHaveLength(2);
++
++            restoreTextRange();
++            expect(nativeSelection.isCollapsed).toBe(true);
++            expect(view.hasFocus).toBe(false);
++            expect(view.state.selection.main.empty).toBe(true);
++            expect(selectionStart()).toBe(true);
++
++            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
++            expect(selectionStart()).toBe(false);
++            restoreTextRange();
++            expect(nativeSelection.isCollapsed).toBe(false);
++        } finally {
++            view.destroy();
++            parent?.remove();
++        }
++    });
++
++    it('lifts a selected group and previews a reorder before its handle leaves the original span', async () => {
++        const initial = 'above\n\n## Group heading\n\ninside group\n\nbelow\n\nend';
++        const view = makeView(initial);
++        const parent = view.dom.parentElement;
++        try {
++            vi.spyOn(view.dom, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600));
++            vi.spyOn(view.scrollDOM, 'clientHeight', 'get').mockReturnValue(600);
++            vi.spyOn(view.contentDOM, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 100, 700, 180));
++            vi.spyOn(view, 'documentTop', 'get').mockReturnValue(100);
++            const lineBlockAt = view.lineBlockAt.bind(view);
++            vi.spyOn(view, 'lineBlockAt').mockImplementation(position =>
++                Object.assign(Object.create(lineBlockAt(position)), {
++                    top: (view.state.doc.lineAt(position).number - 1) * 20,
++                    height: 20,
++                }),
++            );
++            vi.spyOn(view, 'posAtCoords').mockImplementation(({ y }) =>
++                view.state.doc.line(Math.floor((y - 100) / 20) + 1).from,
++            );
++            await nextFrame();
++
++            const { doc } = view.state;
++            view.dispatch({ selection: { anchor: doc.line(3).from, head: doc.line(5).to } });
++            const handle = () => view.dom.querySelector('.md-dragger-handle[data-block-start="3"]')!;
++            handle().dispatchEvent(pointer('pointerdown', 76, 149));
++            window.dispatchEvent(pointer('pointerup', 76, 149));
++            await nextFrame();
++            const highlightedText = (container: ParentNode, selector: string) =>
++                [...container.querySelectorAll(selector)].map(node => node.textContent);
++            const groupRows = ['## Group heading', '', 'inside group'];
++            expect(highlightedText(view.contentDOM, '.md-dragger-drag-source')).toEqual(groupRows);
++
++            handle().dispatchEvent(pointer('pointerdown', 76, 149));
++            window.dispatchEvent(pointer('pointermove', 76, 156));
++            await nextFrame();
++            const flow = view.dom.querySelector<HTMLElement>('.d-live-preview-flow');
++            expect(flow?.style.getPropertyValue('--d-group-drag-y')).toBe('7px');
++            expect(highlightedText(flow!, '.d-live-preview-lifted.d-live-preview-highlight')).toEqual(groupRows);
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++            expect(view.state.doc.toString()).toBe(initial);
++
++            // The bottom of the group has passed "below", while the grip is
++            // still in the group's source span (140 px to 200 px).
++            window.dispatchEvent(pointer('pointermove', 76, 183));
++            await nextFrame();
++            const projected = view.dom.querySelector('.d-live-preview-flow')!;
++            expect(projected.textContent!.indexOf('below')).toBeLessThan(projected.textContent!.indexOf('Group heading'));
++            expect(highlightedText(projected, '.d-live-preview-highlight')).toEqual(groupRows);
++            expect(view.dom.querySelector(horizontalGuide)).toBeNull();
++            window.dispatchEvent(pointer('pointerup', 76, 183));
++            await nextFrame();
++            expect(view.state.doc.toString()).toContain('below\n## Group heading\n\ninside group');
++            expect(view.dom.querySelector('.d-live-preview')).toBeNull();
++        } finally {
++            view.destroy();
++            parent?.remove();
++        }
+     });
+ 
+     it('does not paint the source highlight on other views', async () => {
+diff --git a/src/platform/codemirror/obsidian-dragger.ts b/src/platform/codemirror/obsidian-dragger.ts
+index 9192353..c8d467a 100644
+--- a/src/platform/codemirror/obsidian-dragger.ts
++++ b/src/platform/codemirror/obsidian-dragger.ts
+@@ -1,30 +1,58 @@
+-import { EditorState, StateField, type Extension } from '@codemirror/state';
++import { ChangeSet, EditorState, MapMode, StateEffect, StateField, type Extension, type Text } from '@codemirror/state';
+ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
++import { type App, Component, editorInfoField, MarkdownRenderer } from 'obsidian';
+ import {
++    DRAG_SOURCE_LINE_CLASS,
++    DROP_SEAM_BELOW_CLASS,
++    DROP_SEAM_CLASS,
++    DROP_SEAM_TOP_CLASS,
+     HANDLE_CLASS,
+     mdDragger,
+     dragTransitionEffect,
+     dropSeamDecoration,
+     elementTarget,
+     lineAtPoint,
++    locateEditor,
++    pointerDocument,
+     scrollPort,
+     seamOffset,
+     sourceHighlightDecoration,
+     sourceLineFromInput as handleSourceLineFromInput,
+-    type CodeMirrorGeometryOptions,
+     type MdDraggerCodeMirrorOptions,
+ } from 'md-dragger/adapter/codemirror';
+ import {
++    BlockType,
++    columnTargetAt,
++    COLUMNS_LANGUAGE,
+     detectBlock,
++    formatColumns,
++    hasBlock,
+     isLineNumberInRanges,
++    isColumnsOpening,
++    moveSelectionLineRanges,
++    parseLine,
++    readColumnsAt,
++    selectBlocksInLineRanges,
++    selectOne,
+     selectionLineRanges,
++    type Block,
++    type BlockSelection,
++    type ColumnDrop,
++    type ColumnReturnSlot,
++    type ColumnSpan,
++    type Doc,
++    type DocEdit,
+     type DropPosition,
+     type LineRange,
++    type ParsedLine,
+ } from 'md-dragger/domain';
+-import { dragSelectionDoc, dropSeamState, selectionFromOutputs, type PipelineResult } from 'md-dragger/runtime';
++import {
++    dragSelectionDoc, dropSeamState, selectionFromOutputs, type DefaultUxModule, type PipelineOutput, type PipelineResult,
++} from 'md-dragger/runtime';
+ import { autoScroll } from 'md-dragger/runtime/modules';
+ import type { BlockMenuSettings } from '../../plugin/block-menu-items';
+ import { openBlockTypeMenu } from '../../plugin/block-type-menu';
++import { COLUMN_GRIP, columnsAtElement, createColumnGrid } from '../../plugin/columns';
+ import {
+     CARD_EDITOR_ATTR,
+     DRAGGING_BODY_CLASS,
+@@ -34,9 +62,9 @@ import {
+ 
+ /** Minimal plugin surface used by the editor extension. */
+ export type ObsidianDraggerHost = {
++    app?: App;
+     settings: BlockMenuSettings & {
+         enableMultiLineSelection: boolean;
+-        mouseRangeSelectLongPressMs: number;
+         mobileDragLongPressMs: number;
+         autoScrollEdgeZonePx: number;
+         autoScrollMaxSpeedPx: number;
+@@ -54,16 +82,57 @@ export type ObsidianDraggerHost = {
+  */
+ // Source-mode list indent: 4 columns per level (Obsidian default).
+ const LIST_INDENT_UNIT = 4;
++const HEADING_FOLD_GAP_PX = 2;
++const COLUMN_MIN_WIDTH = 400;
++
++type HandlePress = {
++    doc: Doc;
++    x: number;
++    y: number;
++    documentTop: number;
++    textLeft: number;
++    indentStep: number;
++};
++type GroupDrag = {
++    press: HandlePress;
++    selection: BlockSelection;
++    ranges: LineRange[];
++    offsetY: number;
++};
++const GROUP_DRAG_OFFSET = '--d-group-drag-y';
++const LIFTED_ROW_CLASS = 'd-live-preview-lifted';
++const PREVIEW_HIGHLIGHT_CLASS = 'd-live-preview-highlight';
+ 
+ export function dragHandleExtension(plugin: ObsidianDraggerHost): Extension {
++    let columnHit: ColumnDropHit | null = null;
++    const presses = new WeakMap<EditorView, HandlePress>();
++    const groupDrags = new WeakMap<EditorView, GroupDrag>();
++    const textLeft = (view: EditorView) =>
++        (view.contentDOM.querySelector('.cm-line') ?? view.contentDOM).getBoundingClientRect().left;
++    const desktop = !plugin.isMobilePlatform();
++    const useLeftGrip = desktop && plugin.settings.handleGutterPosition === 'left';
+     const options: MdDraggerCodeMirrorOptions = {
+         // tabSize is always read live from EditorState.tabSize by the adapter.
+         config: {
+             tabSize: 4,
+             listIndentUnit: LIST_INDENT_UNIT,
+         },
++        previewEdits: desktop,
+         listIndentWidthPx: (view) => listIndentStepPx(view),
+-        contentLeft: (view) => view.dom.querySelector<HTMLElement>('.cm-line')!.getBoundingClientRect().left,
++        contentLeft: textLeft,
++        listGripOffsetPx: useLeftGrip
++            ? (view, sourceIndent) => {
++                const press = presses.get(view);
++                if (press) return press.textLeft + (sourceIndent / LIST_INDENT_UNIT) * press.indentStep - press.x;
++            }
++            : undefined,
++        reorderProbeY: desktop
++            ? (source, target, point, selection) => {
++                if (source === target) return groupReorderY(source, point, selection, presses.get(source), groupDrags);
++                groupDrags.delete(source);
++                return point.y;
++            }
++            : undefined,
+         handle: {
+             render: (doc) => createObsidianHandle(doc),
+             side: plugin.settings.handleGutterPosition === 'right' ? 'after' : 'before',
+@@ -76,8 +145,41 @@ export function dragHandleExtension(plugin: ObsidianDraggerHost): Extension {
+         // detached and only becomes identifiable once attached into the
+         // table widget.
+         enabled: isDraggerView,
++        documentKey: plugin.app ? (view) => view.state.field(editorInfoField, false)?.file?.path ?? null : undefined,
++        externalTarget: desktop && plugin.app
++            ? (view) => ({
++                resolveDropPosition(point, { selection }) {
++                    const space = pointerDocument() ?? view.dom.ownerDocument;
++                    const startX = presses.get(view)?.x;
++                    // A grip may itself sit in the side zone. Vertical moves
++                    // along that gutter should still reorder the blocks.
++                    const hit = space === view.dom.ownerDocument && startX !== undefined && Math.abs(point.x - startX) < 8
++                        ? undefined
++                        : resolveColumnTarget(view, point, selection, columnHit, space);
++                    if (hit !== undefined) groupDrags.delete(view);
++                    columnHit = hit ?? null;
++                    return hit ? hit.position : hit;
++                },
++            })
++            : undefined,
+         locate: (view) => ({
+             sourceLineFromInput: (input) => {
++                const target = elementTarget(input.native);
++                const handle = target?.closest('.' + HANDLE_CLASS);
++                if (handle && view.dom.contains(handle)) {
++                    presses.set(view, {
++                        doc: view.state.doc,
++                        x: input.point.x,
++                        y: input.point.y,
++                        documentTop: view.documentTop,
++                        textLeft: useLeftGrip ? textLeft(view) : 0,
++                        indentStep: useLeftGrip ? listIndentStepPx(view) : 0,
++                    });
++                } else {
++                    presses.delete(view);
++                }
++                const grip = target?.closest<HTMLElement>('.' + COLUMN_GRIP);
++                if (grip) return columnsAtElement(view, grip)?.startLine ?? null;
+                 // Adapter already resolves handle → data-block-start.
+                 // Host only adds mobile row-as-handle.
+                 if (!plugin.isMobilePlatform() || !plugin.isMobileDragModeEnabled()) {
+@@ -85,7 +187,6 @@ export function dragHandleExtension(plugin: ObsidianDraggerHost): Extension {
+                 }
+                 const fromHandle = handleSourceLineFromInput(view, input);
+                 if (fromHandle !== null) return fromHandle;
+-                const target = elementTarget(input.native);
+                 if (target && !view.dom.contains(target)) return null;
+                 return lineAtPoint(view, input.point);
+             },
+@@ -94,7 +195,42 @@ export function dragHandleExtension(plugin: ObsidianDraggerHost): Extension {
+         // after Obsidian moves the editor into a card iframe or a pop-out window.
+         ux: (view) => ({
+             gesture: () => gestureConfig(plugin),
++            selectionFromInput: (input, block) => {
++                const grip = elementTarget(input.native)?.closest<HTMLElement>('.' + HANDLE_CLASS);
++                if (!grip || !view.dom.contains(grip)) return null;
++                if (grip.classList.contains(COLUMN_GRIP)) {
++                    const layout = columnsAtElement(view, grip);
++                    const index = Number(grip.dataset.columnIndex);
++                    return layout?.columns[index] ? selectOne({
++                        ...block, lines: { startLine: layout.startLine, endLine: layout.endLine }, columnIndex: index,
++                    }) : null;
++                }
++                if (!desktop || plugin.settings.enableMultiLineSelection === false) return null;
++
++                const { doc, selection: textSelection } = view.state;
++                const ranges = textSelection.ranges.filter(range => !range.empty).map(range => ({
++                    startLine: doc.lineAt(range.from).number,
++                    // A selection ending at column zero excludes that final line.
++                    endLine: doc.lineAt(range.to - 1).number,
++                }));
++                if (!ranges.length || ranges[0].startLine === ranges[ranges.length - 1].endLine) return null;
++                const selection = selectBlocksInLineRanges(doc, ranges, { tabSize: view.state.tabSize });
++                if (!hasBlock(selection, block)) return null;
++
++                input.claim?.();
++                // Release editor focus so Live Preview hides the active Markdown syntax.
++                view.contentDOM.blur();
++                view.dispatch({ selection: { anchor: textSelection.main.head } });
++                clearNativeEditorSelection(view);
++                return { selectOnPress: selection };
++            },
+             modules: [
++                ...(desktop ? [{
++                    name: 'column-return',
++                    onDragEnd(_context, result) {
++                        if (result.kind === 'applied') trackExtractedColumn(view, result.edits);
++                    },
++                } satisfies DefaultUxModule] : []),
+                 autoScroll(
+                     scrollPort(() => view.dom.ownerDocument),
+                     () => ({
+@@ -106,18 +242,21 @@ export function dragHandleExtension(plugin: ObsidianDraggerHost): Extension {
+         }),
+         onChange: (result) => {
+             for (const item of result.outputs) {
++                if (item.type === 'terminal') columnHit = null;
+                 if (item.type === 'dropped') plugin.notifyDragDrop();
+             }
+         },
+     };
+ 
+     return [
+-        EditorView.editorAttributes.of({ class: ROOT_EDITOR_CLASS }),
++        EditorView.editorAttributes.of({ class: desktop ? ROOT_EDITOR_CLASS + ' d-realtime-drag' : ROOT_EDITOR_CLASS }),
+         presentSettingsInEditorDocument(plugin),
+         syncHandleGeometry(),
++        desktop ? columnReturnSlots : [],
+         ...mdDragger(options),
+-        dropIndicatorPaint(options),
+-        selectionPaint(),
++        dropIndicatorPaint(options, () => columnHit),
++        desktop ? liveDropPreview(groupDrags, plugin.app) : [],
++        selectionPaint(desktop),
+         handleHover(),
+         gestureShell(plugin),
+     ];
+@@ -162,7 +301,7 @@ function syncHandleGeometry(): Extension {
+                 this.view.requestMeasure({
+                     key: this,
+                     read: (view) => {
+-                        const lineLeft = view.dom.querySelector<HTMLElement>('.cm-line')!.getBoundingClientRect().left;
++                        const lineLeft = (view.contentDOM.querySelector('.cm-line') ?? view.contentDOM).getBoundingClientRect().left;
+                         const gutter = view.dom.querySelector<HTMLElement>('.md-dragger-gutter');
+                         const gutterLeft = gutter ? gutter.getBoundingClientRect().left : lineLeft;
+                         const textOffset = Math.max(0, lineLeft - gutterLeft);
+@@ -179,15 +318,44 @@ function syncHandleGeometry(): Extension {
+                             gutter && view.dom.ownerDocument.defaultView?.frameElement != null
+                                 ? gutter.getBoundingClientRect().left - view.scrollDOM.getBoundingClientRect().left
+                                 : null;
++
++                        const headingFoldOffsets = new Map<number, number>();
++                        if (gutter?.parentElement?.classList.contains('cm-gutters-before')) {
++                            const textEdge = gutterLeft + textOffset;
++                            const headings = view.contentDOM.querySelectorAll(':scope > .cm-line.HyperMD-header');
++                            for (const heading of Array.from(headings)) {
++                                const fold = heading.querySelector(':scope > .cm-fold-indicator .collapse-indicator');
++                                const bounds = fold?.getBoundingClientRect();
++                                if (!bounds?.width || !bounds.height) continue;
++                                const line = view.state.doc.lineAt(view.posAtDOM(heading)).number;
++                                const offset = Math.max(0, textEdge - bounds.left + HEADING_FOLD_GAP_PX);
++                                headingFoldOffsets.set(line, offset);
++                            }
++                        }
++                        const handles = Array.from(
++                            gutter?.querySelectorAll<HTMLElement>(`.${HANDLE_CLASS}[data-block-start]`) ?? [],
++                            (handle) => ({
++                                handle,
++                                foldOffset: headingFoldOffsets.get(Number(handle.dataset.blockStart)),
++                            }),
++                        );
+                         return {
+                             textOffset,
+                             collapseIndicatorOffset,
+                             cardGutterLeft,
++                            handles,
+                         };
+                     },
+-                    write: ({ textOffset, collapseIndicatorOffset, cardGutterLeft }, view) => {
++                    write: ({ textOffset, collapseIndicatorOffset, cardGutterLeft, handles }, view) => {
+                         view.dom.style.setProperty('--d-handle-text-offset', `${textOffset}px`);
+                         view.dom.style.setProperty('--d-collapse-indicator-offset', `${collapseIndicatorOffset}px`);
++                        for (const { handle, foldOffset } of handles) {
++                            if (foldOffset === undefined) {
++                                handle.style.removeProperty('--d-heading-fold-offset');
++                            } else {
++                                handle.style.setProperty('--d-heading-fold-offset', `${foldOffset}px`);
++                            }
++                        }
+                         if (cardGutterLeft === null) {
+                             view.dom.removeAttribute(CARD_EDITOR_ATTR);
+                             view.dom.style.removeProperty('--d-gutter-left');
+@@ -251,22 +419,358 @@ function gestureConfig(plugin: ObsidianDraggerHost) {
+     const mobile = plugin.isMobilePlatform();
+     return {
+         dragArmMs: mobile ? plugin.settings.mobileDragLongPressMs : 0,
+-        multiSelectMs: plugin.settings.mouseRangeSelectLongPressMs,
++        dragSelectionImmediately: !mobile,
+         dragStartMoveThresholdPx: mobile ? 8 : 4,
+         dragCancelMoveThresholdPx: Number.POSITIVE_INFINITY,
+-        multiSelectEnabled: plugin.settings.enableMultiLineSelection !== false,
++        multiSelectEnabled: false,
++    };
++}
++
++function groupReorderY(
++    view: EditorView, point: { x: number; y: number }, selection: BlockSelection, press: HandlePress | undefined,
++    groupDrags: WeakMap<EditorView, GroupDrag>,
++): number {
++    const { doc } = view.state;
++    if (
++        !press || press.doc !== doc || selection.blocks.length < 2 ||
++        Math.abs(point.x - press.x) >= Math.max(8, press.indentStep / 2)
++    ) {
++        groupDrags.delete(view);
++        return point.y;
++    }
++    let group = groupDrags.get(view);
++    if (group?.press !== press || group.selection !== selection) {
++        group = { press, selection, ranges: moveSelectionLineRanges(doc, selection), offsetY: 0 };
++        groupDrags.set(view, group);
++    }
++    const documentTop = view.documentTop;
++    group.offsetY = point.y - press.y + press.documentTop - documentTop;
++    // Probe the leading edge of a contiguous group. Preserve pointer-based
++    // placement for disjoint selections, which have no single occupied band.
++    if (group.ranges.length !== 1 || group.offsetY === 0) return point.y;
++    const range = group.ranges[0];
++    const edge = group.offsetY > 0
++        ? view.lineBlockAt(doc.line(range.endLine).to).bottom
++        : view.lineBlockAt(doc.line(range.startLine).from).top;
++    const viewport = view.scrollDOM.getBoundingClientRect();
++    return Math.max(viewport.top + 1, Math.min(viewport.bottom - 1, documentTop + edge + group.offsetY));
++}
++
++const rememberColumn = StateEffect.define<ColumnReturnSlot>();
++
++function mapColumnSpan(span: ColumnSpan, changes: ChangeSet): ColumnSpan {
++    return { from: changes.mapPos(span.from, 1), to: changes.mapPos(span.to, -1) };
++}
++
++function wholeLines(doc: Text, span: ColumnSpan): ColumnSpan {
++    const first = doc.lineAt(span.from);
++    const last = doc.lineAt(Math.max(span.from, span.to));
++    return { from: first.from, to: last.to };
++}
++
++const columnReturnSlots = StateField.define<readonly ColumnReturnSlot[]>({
++    create: () => [],
++    update(slots, tr) {
++        if (tr.docChanged) {
++            slots = slots.flatMap(slot => {
++                const moved = mapColumnSpan(slot.moved, tr.changes);
++                const origin = mapColumnSpan(slot.origin, tr.changes);
++                if (moved.from >= moved.to || (slot.origin.from < slot.origin.to && origin.from >= origin.to)) return [];
++                return [{
++                    ...slot,
++                    moved: wholeLines(tr.newDoc, moved),
++                    inserted: mapColumnSpan(slot.inserted, tr.changes),
++                    origin: wholeLines(tr.newDoc, origin),
++                }];
++            });
++        }
++        for (const effect of tr.effects) {
++            if (effect.is(rememberColumn)) slots = [...slots, effect.value];
++        }
++        return slots;
++    },
++});
++
++function trackExtractedColumn(view: EditorView, edits: DocEdit[]): void {
++    const edit = edits.find(candidate => candidate.columnReturn);
++    if (!edit?.columnReturn) return;
++    const doc = ChangeSet.of(edit.changes, edit.doc.length).apply(edit.doc as Text);
++    if (view.state.doc.eq(doc)) view.dispatch({ effects: rememberColumn.of(edit.columnReturn) });
++}
++
++function columnReturnFor(state: EditorState, selection: BlockSelection): ColumnReturnSlot | undefined {
++    const slots = state.field(columnReturnSlots, false);
++    if (!slots?.length || selection.blocks[0]?.columnIndex !== undefined) return;
++    const { doc } = state;
++    const ranges = moveSelectionLineRanges(doc, selection);
++    if (ranges.length !== 1) return;
++    const [range] = ranges;
++    return slots.find(slot => {
++        const markdown = doc.sliceString(slot.moved.from, slot.moved.to);
++        if (!markdown.trim()) return false;
++        const start = doc.lineAt(slot.moved.from + markdown.length - markdown.trimStart().length).number;
++        const end = doc.lineAt(slot.moved.from + markdown.trimEnd().length).number;
++        // A grip on the first block can restore the pane. An explicit
++        // multi-block selection must cover the full pane.
++        return range.startLine === start && range.endLine <= end &&
++            (selection.blocks.length === 1 || range.endLine === end);
++    });
++}
++
++type ColumnSplit = { hitX: number; dividerX: number };
++type ColumnEdges = { top: number; bottom: number } &
++    ({ split: ColumnSplit } | { xs: number[]; panes: DOMRect[] });
++type ColumnPlacement = Pick<ColumnDrop, 'index' | 'inside' | 'returnSlot'>;
++type ColumnTarget = { target: Block; edges: ColumnEdges; placement: ColumnPlacement };
++type ColumnProbe = {
++    x: number;
++    y: number;
++    split: ColumnSplit | null;
++    viewport: DOMRect;
++    allowInside: boolean;
++};
++type ColumnDropHit = {
++    source: EditorView;
++    view: EditorView;
++    selection: BlockSelection;
++    position: DropPosition;
++    edges: ColumnEdges;
++    y: number;
++    scrollTop: number;
++    contentLeft: number;
++    contentRight: number;
++};
++type ColumnPreviewRow = { line: number; node: HTMLElement; grid: HTMLElement | null };
++const columnPreviewRows = new WeakMap<EditorView, {
++    doc: Doc;
++    rows: ColumnPreviewRow[];
++    insertedRows: HTMLElement[];
++}>();
++
++function gridEdges(grid: HTMLElement, viewport: DOMRect): ColumnEdges | null {
++    const rect = grid.getBoundingClientRect();
++    const separators = Array.from(grid.querySelectorAll(':scope > .d-columns-separator'), e => e.getBoundingClientRect());
++    const panes = Array.from(grid.querySelectorAll(':scope > .d-columns-pane'), pane => pane.getBoundingClientRect());
++    if (!panes.length) return null;
++    const xs = separators.some(separator => separator.width === 0)
++        ? []
++        : [rect.left, ...separators.map(separator => (separator.left + separator.right) / 2), rect.right];
++    return {
++        xs, panes,
++        top: Math.max(rect.top, viewport.top), bottom: Math.min(rect.bottom, viewport.bottom),
++    };
++}
++
++function columnEdges(view: EditorView, target: Block, split: ColumnSplit | null, viewport: DOMRect): ColumnEdges | null {
++    const { doc } = view.state;
++    if (readColumnsAt(doc, target.lines.startLine)) {
++        const grid = Array.from(view.contentDOM.querySelectorAll<HTMLElement>('.d-columns-grid'))
++            .find(element => !element.parentElement?.closest('.d-columns-pane') &&
++                columnsAtElement(view, element)?.startLine === target.lines.startLine);
++        return grid ? gridEdges(grid, viewport) : null;
++    }
++    if (!split) return null;
++    const first = view.lineBlockAt(doc.line(target.lines.startLine).from);
++    const last = view.lineBlockAt(doc.line(target.lines.endLine).to);
++    return {
++        split,
++        top: Math.max(view.documentTop + first.top, viewport.top),
++        bottom: Math.min(view.documentTop + last.bottom, viewport.bottom),
++    };
++}
++
++function columnBoundary(xs: number[], x: number, held = -1): number {
++    const last = xs.length - 1;
++    return xs.findIndex((edge, index) => {
++        const slack = held === index ? 8 : 0;
++        if (index === last) return x >= edge - 40 - slack;
++        return index > 0 && Math.abs(x - edge) <= 12 + slack;
++    });
++}
++
++function columnPlacement(edges: ColumnEdges, probe: ColumnProbe, held?: ColumnPlacement): ColumnPlacement | null {
++    const { x, y, split, allowInside } = probe;
++    if ('split' in edges) return x >= edges.split.hitX ? { index: 1 } : null;
++    if (split && x >= split.dividerX) {
++        const boundary = columnBoundary(edges.xs, x, held?.inside ? undefined : held?.index);
++        if (boundary >= 0) return { index: boundary };
++    }
++    if (!allowInside) return null;
++    const index = edges.panes.findIndex(pane =>
++        pane.width > 0 && pane.height > 0 && x >= pane.left && x <= pane.right && y >= pane.top && y <= pane.bottom,
++    );
++    return index >= 0 ? { index, inside: true } : null;
++}
++
++function touchesSelection(target: Block, selection: BlockSelection | null): boolean {
++    return selection?.blocks.some(({ lines }) =>
++        lines.startLine <= target.lines.endLine && lines.endLine >= target.lines.startLine,
++    ) ?? false;
++}
++
++function targetInPreview(
++    view: EditorView, rows: ColumnPreviewRow[], selection: BlockSelection | null, probe: ColumnProbe,
++): (ColumnTarget & { gap: number }) | null {
++    const { y, split, viewport } = probe;
++    const tabSize = view.state.facet(EditorState.tabSize);
++    let nearest: (ColumnTarget & { gap: number }) | null = null;
++    let bestCenter = Number.POSITIVE_INFINITY;
++    for (const { line, node, grid } of rows) {
++        const rect = node.getBoundingClientRect();
++        const edges = grid ? gridEdges(grid, viewport) : split && {
++            split, top: Math.max(rect.top, viewport.top), bottom: Math.min(rect.bottom, viewport.bottom),
++        };
++        if (!edges || edges.bottom <= edges.top) continue;
++        const placement = columnPlacement(edges, probe);
++        if (!placement) continue;
++        const gap = Math.max(edges.top - y, y - edges.bottom, 0);
++        const center = Math.abs(y - (edges.top + edges.bottom) / 2);
++        // A new split or an append can use the gap near the target block.
++        // To insert between existing columns, aim inside the grid.
++        const outsideEdge = 'xs' in edges && !placement.inside && placement.index === edges.xs.length - 1;
++        const gapTolerance = 'split' in edges || outsideEdge ? 14 : 0;
++        if (gap > gapTolerance ||
++            (nearest && (gap > nearest.gap || (gap === nearest.gap && center >= bestCenter)))) continue;
++        const target = columnTargetAt(view.state.doc, line, tabSize);
++        if (!target || touchesSelection(target, selection)) continue;
++        nearest = { target, edges, placement, gap };
++        bestCenter = center;
++    }
++    return nearest;
++}
++
++function targetInEditor(view: EditorView, content: DOMRect, probe: ColumnProbe): ColumnTarget | null {
++    const { x, y, split, viewport } = probe;
++    const { doc } = view.state;
++    const pointInBody = { x: Math.max(content.left + 1, Math.min(x, content.right - 1)), y };
++    const frame = view.dom.ownerDocument.elementFromPoint(pointInBody.x, y)?.closest<HTMLElement>('.d-columns-frame');
++    const layout = frame && columnsAtElement(view, frame);
++    const line = layout?.startLine ?? lineAtPoint(view, pointInBody);
++    if (line === null || line > doc.lines) return null;
++    const target = layout
++        ? { type: BlockType.CodeBlock, lines: { startLine: layout.startLine, endLine: layout.endLine } }
++        : columnTargetAt(doc, line, view.state.facet(EditorState.tabSize));
++    if (!target) return null;
++    const edges = columnEdges(view, target, split, viewport);
++    if (!edges || edges.bottom <= edges.top || y < edges.top || y > edges.bottom) return null;
++    const placement = columnPlacement(edges, probe);
++    return placement ? { target, edges, placement } : null;
++}
++
++function originalColumnTarget(
++    view: EditorView, slot: ColumnReturnSlot, content: DOMRect, { x, y, split, viewport }: ColumnProbe,
++): ColumnTarget | null {
++    if (x < content.left || x > content.right) return null;
++    const { doc } = view.state;
++    const startLine = doc.lineAt(slot.origin.from).number;
++    const endLine = doc.lineAt(slot.origin.to).number;
++    const preview = columnPreviewRows.get(view);
++    const visible = preview?.doc === doc ? preview.rows.filter(row => row.line >= startLine && row.line <= endLine)
++        .map(row => row.node.getBoundingClientRect()) : [];
++    const top = visible.length
++        ? Math.min(...visible.map(rect => rect.top))
++        : view.documentTop + view.lineBlockAt(slot.origin.from).top;
++    const bottom = visible.length
++        ? Math.max(...visible.map(rect => rect.bottom))
++        : view.documentTop + view.lineBlockAt(slot.origin.to).bottom;
++    const edges = {
++        split: split ?? { hitX: content.left, dividerX: content.left + content.width / 2 },
++        top: Math.max(top, viewport.top), bottom: Math.min(bottom, viewport.bottom),
++    };
++    if (y < edges.top - 7 || y > edges.bottom + 7) return null;
++    const type = slot.remainingWeight === undefined ? BlockType.CodeBlock : BlockType.Paragraph;
++    return { target: { type, lines: { startLine, endLine } }, edges, placement: { index: slot.index, returnSlot: slot } };
++}
++
++function resolveColumnTarget(
++    source: EditorView, point: { x: number; y: number }, selection: BlockSelection, previous: ColumnDropHit | null,
++    space: Document,
++): ColumnDropHit | null | undefined {
++    const hit = locateEditor(point.x, point.y, space);
++    if (!hit) return undefined;
++    const { view, x, y } = hit;
++    const first = selection.blocks[0];
++    const internal = first?.columnIndex !== undefined;
++    const sourceFile = source.state.field(editorInfoField, false)?.file;
++    if (source !== view && sourceFile && sourceFile === view.state.field(editorInfoField, false)?.file) {
++        // Separate editors of the same note have different document snapshots.
++        // Do not apply a two-document transaction to that one file.
++        return internal ? null : undefined;
++    }
++    if (!view.dom.closest('.is-live-preview')) return internal ? null : undefined;
++
++    const { doc } = view.state;
++    const content = view.contentDOM.getBoundingClientRect();
++    const scroller = view.scrollDOM;
++    const viewport = scroller.getBoundingClientRect();
++    if (x < viewport.left || x > viewport.right || y < Math.max(content.top, viewport.top) || y > viewport.bottom) {
++        return undefined;
++    }
++    const wholeLayout = selection.blocks.length === 1 && first?.type === BlockType.CodeBlock &&
++        readColumnsAt(source.state.doc, first.lines.startLine);
++    const probe: ColumnProbe = {
++        x, y, viewport,
++        // A narrow editor can receive content inside a pane of an existing layout.
++        split: content.width >= COLUMN_MIN_WIDTH ? {
++            // Start the new split before the divider to reduce pointer travel in wide notes.
++            hitX: content.left + content.width / 3,
++            dividerX: content.left + content.width / 2,
++        } : null,
++        allowInside: !internal && !wholeLayout,
++    };
++
++    // The destination block becomes a grid once a column preview opens. Keep
++    // its original hit area through that transition and through pointerup.
++    const previousColumns = previous?.position.columns;
++    const holding = (
++        previous && previousColumns && previous.view === view && previous.source === source &&
++        previous.selection === selection && previous.position.doc === doc && previous.scrollTop === scroller.scrollTop &&
++        previous.contentLeft === content.left && previous.contentRight === content.right &&
++        y >= Math.min(previous.edges.top, previous.y) - 7 && y <= Math.max(previous.edges.bottom, previous.y) + 7
++    ) ? previous : null;
++
++    const slot = source === view ? columnReturnFor(view.state, selection) : undefined;
++    if (slot && holding && previousColumns?.returnSlot === slot && x >= content.left && x <= content.right) return holding;
++    let candidate = slot ? originalColumnTarget(view, slot, content, probe) : null;
++    if (!candidate && holding && previousColumns && !previousColumns.returnSlot) {
++        const placement = columnPlacement(holding.edges, probe, previousColumns);
++        if (placement) {
++            return { ...holding, position: { ...holding.position, columns: { target: previousColumns.target, ...placement } } };
++        }
++    }
++
++    const preview = columnPreviewRows.get(view);
++    if (!candidate && preview?.doc === doc) {
++        const localSelection = source === view && !internal ? selection : null;
++        const visible = targetInPreview(view, preview.rows, localSelection, probe);
++        candidate = visible;
++        // The reordered source can cover the row that the pointer originally
++        // targeted. A horizontal move from that area still means "beside" that
++        // row, provided a different destination is not visible at this height.
++        if (visible?.gap !== 0 && preview.insertedRows.some(node => {
++            const rect = node.getBoundingClientRect();
++            return y >= rect.top && y <= rect.bottom;
++        })) {
++            const anchor = targetInEditor(view, content, probe);
++            if (anchor && !touchesSelection(anchor.target, localSelection)) candidate = anchor;
++        }
++    } else if (!candidate) {
++        candidate = targetInEditor(view, content, probe);
++    }
++    if (!candidate) return undefined;
++    const { target, placement, edges } = candidate;
++    return {
++        source, view, selection, edges, y, scrollTop: scroller.scrollTop,
++        contentLeft: content.left, contentRight: content.right,
++        position: { doc, line: target.lines.startLine, parent: null, columns: { target, ...placement } },
+     };
+ }
+ 
+-// The drop seam is a plain CM6 line decoration built by the adapter
+-// (dropSeamDecoration) on the seam row — above the first line, or below the
+-// previous line. The row itself is untouched — zero layout impact — and it
+-// rides the editor's render pipeline like the source highlight, so scrolling
+-// repaints it with the text flow. The visible line is drawn by an
+-// overflowing ::before/::after pseudo-element (styled by the protocol class
+-// names in styles.css); its x offset comes from CSS variables that the view
+-// plugin below fills from the adapter's seamOffset geometry.
+-function dropIndicatorPaint(options: CodeMirrorGeometryOptions): Extension {
++// Reordered blocks are visible in the desktop preview. Only column drops need
++// a guide there. Mobile still decorates the horizontal seam in the editor.
++function dropIndicatorPaint(
++    options: MdDraggerCodeMirrorOptions, columnHit: () => ColumnDropHit | null,
++): Extension {
+     const dropIndicatorField = StateField.define<DecorationSet>({
+         create: () => Decoration.none,
+         update(deco, tr) {
+@@ -282,30 +786,40 @@ function dropIndicatorPaint(options: CodeMirrorGeometryOptions): Extension {
+     });
+ 
+     return [
+-        dropIndicatorField,
++        options.previewEdits ? [] : dropIndicatorField,
+         ViewPlugin.fromClass(
+             class {
+                 private position: DropPosition | null = null;
++                private invalid = false;
++                private guide: HTMLElement | null = null;
+ 
+-                constructor(private readonly view: EditorView) {}
++                constructor(private readonly view: EditorView) {
++                    view.scrollDOM.addEventListener('scroll', this.sync, { passive: true });
++                }
+ 
+                 update(update: ViewUpdate) {
+                     let seamMoved = false;
+                     for (const tr of update.transactions) {
+                         for (const effect of tr.effects) {
+                             if (effect.is(dragTransitionEffect)) {
+-                                this.position = dropSeamState(effect.value.outputs, update.state.doc).position;
++                                const { position, invalid } = dropSeamState(effect.value.outputs, update.state.doc);
++                                const columns = position?.columns;
++                                this.position = options.previewEdits && (!columns || columns.inside) ? null : position;
++                                this.invalid = invalid;
+                                 seamMoved = true;
+                             }
+                         }
+                     }
+-                    // Refill the geometry CSS variables on every drag_over —
+-                    // scrolling alone never changes geometry, so waiting for
+-                    // geometryChanged would leave the seam at a stale offset.
+                     if (seamMoved || update.geometryChanged) this.sync();
+                 }
+ 
+-                private sync() {
++                private readonly sync = (): void => {
++                    if (this.position?.columns) {
++                        this.removeSeamVars();
++                        this.measureGuide();
++                        return;
++                    }
++                    this.clearGuide();
+                     if (this.position === null) {
+                         this.removeSeamVars();
+                         return;
+@@ -320,39 +834,78 @@ function dropIndicatorPaint(options: CodeMirrorGeometryOptions): Extension {
+                     }
+                     this.view.dom.style.setProperty('--d-seam-left', `${offset.left}px`);
+                     this.view.dom.style.setProperty('--d-seam-width', `${offset.width}px`);
+-                }
++                };
+ 
+                 private removeSeamVars() {
+                     this.view.dom.style.removeProperty('--d-seam-left');
+                     this.view.dom.style.removeProperty('--d-seam-width');
+                 }
++
++                destroy(): void {
++                    this.view.scrollDOM.removeEventListener('scroll', this.sync);
++                    this.removeSeamVars();
++                    this.clearGuide();
++                }
++
++                private clearGuide(): void {
++                    this.guide?.remove();
++                    this.guide = null;
++                }
++
++                private measureGuide(): void {
++                    this.view.requestMeasure({
++                        key: this,
++                        read: view => {
++                            const columns = this.position?.columns;
++                            const hit = columnHit();
++                            if (!columns || columns.returnSlot || hit?.view !== view || hit.position.doc !== view.state.doc) return null;
++                            const { edges } = hit;
++                            const x = 'split' in edges ? edges.split.dividerX : edges.xs[columns.index];
++                            if (x === undefined) return null;
++                            const editor = view.dom.getBoundingClientRect();
++                            return {
++                                left: x - editor.left, top: edges.top - editor.top,
++                                height: edges.bottom - edges.top,
++                            };
++                        },
++                        write: box => {
++                            if (!box || !this.position?.columns) {
++                                this.clearGuide();
++                                return;
++                            }
++                            if (!this.guide) {
++                                this.guide = this.view.dom.ownerDocument.createElement('div');
++                                this.guide.className = 'd-columns-drop-line';
++                                this.guide.setAttribute('aria-hidden', 'true');
++                                this.view.dom.append(this.guide);
++                            }
++                            this.guide.style.left = box.left + 'px';
++                            this.guide.style.top = box.top + 'px';
++                            this.guide.style.height = box.height + 'px';
++                            this.guide.classList.toggle('is-invalid', this.invalid);
++                        },
++                    });
++                }
+             },
+         ),
+     ];
+ }
+ 
+-// Selected source rows as CM6 line decorations built by the adapter
+-// (sourceHighlightDecoration) from the engine's per-view output stream
+-// (dragTransitionEffect) — no dispatch, no global bus, no cross-view leakage.
+-// Each row carries its nesting level as the protocol's --d-source-level; the
+-// rendered indent step is a view-level CSS variable set by the plugin below,
+-// and the stylesheet multiplies the two so the highlight leaves the nesting
+-// gap on the left.
+-const dragSourceLinesField = StateField.define<DecorationSet>({
+-    create: () => Decoration.none,
+-    update(deco, tr) {
+-        deco = deco.map(tr.changes);
+-        for (const effect of tr.effects) {
+-            if (effect.is(dragTransitionEffect)) {
+-                deco = sourceHighlightDecoration(effect.value.outputs, tr.state);
++function selectionPaint(desktop: boolean): Extension {
++    const dragSourceLinesField = StateField.define<DecorationSet>({
++        create: () => Decoration.none,
++        update(deco, tr) {
++            deco = deco.map(tr.changes);
++            for (const effect of tr.effects) {
++                if (effect.is(dragTransitionEffect)) {
++                    deco = sourceHighlightDecoration(effect.value.outputs, tr.state, desktop);
++                }
+             }
+-        }
+-        return deco;
+-    },
+-    provide: (field) => EditorView.decorations.from(field),
+-});
++            return deco;
++        },
++        provide: (field) => EditorView.decorations.from(field),
++    });
+ 
+-function selectionPaint(): Extension {
+     return [
+         dragSourceLinesField,
+         ViewPlugin.fromClass(
+@@ -380,9 +933,8 @@ function selectionPaint(): Extension {
+                             }
+                         }
+                     }
+-                    // The rendered indent step is a view-level CSS variable;
+-                    // the decoration only carries the nesting level.
+-                    if (!this.indentStepSet || update.geometryChanged) {
++                    // Mobile highlights start at the list item's indent.
++                    if (!desktop && (!this.indentStepSet || update.geometryChanged)) {
+                         this.indentStepSet = true;
+                         this.view.dom.style.setProperty('--d-list-indent-step', `${listIndentStepPx(this.view)}px`);
+                     }
+@@ -395,13 +947,14 @@ function selectionPaint(): Extension {
+                 }
+ 
+                 private syncSelectedHandles() {
+-                    const handles = Array.from(this.view.dom.querySelectorAll(`.${HANDLE_CLASS}[data-block-start]`));
+-                    for (const handle of handles) {
++                    const handles = this.view.scrollDOM.querySelectorAll(`.${HANDLE_CLASS}[data-block-start]`);
++                    let groupHandleShown = false;
++                    for (const handle of Array.from(handles)) {
+                         const line = Number(handle.getAttribute('data-block-start'));
+-                        handle.classList.toggle(
+-                            'is-selected',
+-                            Number.isInteger(line) && isLineNumberInRanges(line, this.selectedRanges),
+-                        );
++                        const selected = Number.isInteger(line) && isLineNumberInRanges(line, this.selectedRanges);
++                        handle.classList.toggle('is-selected', selected);
++                        handle.classList.toggle('is-group-handle', selected && !groupHandleShown);
++                        groupHandleShown ||= selected;
+                     }
+                 }
+             },
+@@ -466,13 +1019,28 @@ function handleHover(): Extension {
+     );
+ }
+ 
+-// Drag-state classes and the touch-move lock go on the document that contains
++function clearNativeEditorSelection(view: EditorView): void {
++    const root = view.contentDOM.getRootNode() as Node & { getSelection?: () => Selection | null };
++    const selection = root.getSelection?.() ?? view.dom.ownerDocument.getSelection();
++    if (selection && !selection.isCollapsed &&
++        view.dom.contains(selection.anchorNode) && view.dom.contains(selection.focusNode)) {
++        // A native range can focus the editor again and reveal Markdown syntax.
++        view.contentDOM.blur();
++        selection.removeAllRanges();
++    }
++}
++
++// Drag-state classes and gesture locks go on the document that contains
+ // the editor: the main window's, a pop-out window's, or a canvas card's iframe.
+ function gestureShell(plugin: ObsidianDraggerHost): Extension {
++    const desktop = !plugin.isMobilePlatform();
+     return ViewPlugin.fromClass(
+         class {
+             private lastPress: { event: PointerEvent; onHandle: boolean } | null = null;
+             private lockedDocument: Document | null = null;
++            private selectionDocument: Document | null = null;
++            private readonly preventTextSelection = (e: Event) => e.preventDefault();
++            private readonly onSelectionChange = () => clearNativeEditorSelection(this.view);
+             private readonly onPointerDown = (e: PointerEvent) => {
+                 // Nested table-cell editors are not dragger views: never
+                 // record a press or (mobile) block their pointer handling.
+@@ -482,7 +1050,7 @@ function gestureShell(plugin: ObsidianDraggerHost): Extension {
+                 // space must not.
+                 this.lastPress = {
+                     event: e,
+-                    onHandle: elementTarget(e)?.closest(`.${HANDLE_CLASS}`) != null,
++                    onHandle: elementTarget(e)?.closest(`.${HANDLE_CLASS}:not(.${COLUMN_GRIP})`) != null,
+                 };
+                 if (plugin.isMobilePlatform() && plugin.isMobileDragModeEnabled()) {
+                     e.preventDefault();
+@@ -512,6 +1080,7 @@ function gestureShell(plugin: ObsidianDraggerHost): Extension {
+ 
+             destroy() {
+                 this.setLock(false);
++                this.setSelectionLock(null);
+                 // The consuming plugin may be destroyed before the runtime flushes its
+                 // final state; always clear the dragging class so the cursor
+                 // never stays stuck in grab mode.
+@@ -524,8 +1093,13 @@ function gestureShell(plugin: ObsidianDraggerHost): Extension {
+                 for (const output of outputs) {
+                     if (output.type === 'state_changed') {
+                         const t = output.state.type;
++                        const doc = this.view.dom.ownerDocument;
+                         this.setLock(t !== 'idle');
+-                        this.view.dom.ownerDocument.body.classList.toggle(DRAGGING_BODY_CLASS, t === 'dragging');
++                        doc.body.classList.toggle(DRAGGING_BODY_CLASS, t === 'dragging');
++                        if (desktop) {
++                            const isDragSource = t === 'dragging' && dragSelectionDoc(outputs) === this.view.state.doc;
++                            this.setSelectionLock(isDragSource ? doc : null);
++                        }
+                     }
+                     if (output.type === 'cancelled' && output.reason === 'press_cancelled') {
+                         const press = this.lastPress;
+@@ -549,6 +1123,20 @@ function gestureShell(plugin: ObsidianDraggerHost): Extension {
+                 }
+             }
+ 
++            private setSelectionLock(doc: Document | null) {
++                if (doc === this.selectionDocument) return;
++                this.selectionDocument?.removeEventListener('selectionchange', this.onSelectionChange, { capture: true });
++                this.selectionDocument = doc;
++                if (doc) {
++                    // Discard ranges before CodeMirror reads them during the drag.
++                    doc.addEventListener('selectionchange', this.onSelectionChange, { capture: true });
++                    this.view.dom.addEventListener('selectstart', this.preventTextSelection, { capture: true });
++                    this.onSelectionChange();
++                } else {
++                    this.view.dom.removeEventListener('selectstart', this.preventTextSelection, { capture: true });
++                }
++            }
++
+             private setLock(locked: boolean) {
+                 if (locked === (this.lockedDocument !== null)) return;
+                 if (locked) {
+@@ -565,3 +1153,517 @@ function gestureShell(plugin: ObsidianDraggerHost): Extension {
+         },
+     );
+ }
++
++type PreviewRow = { doc: Doc; from: number; lines: number; text: string; node: HTMLElement };
++type Preview = {
++    edit: DocEdit;
++    sourceDoc: Doc;
++    changes: ChangeSet;
++    doc: Text;
++    changed: { from: number; to: number }[];
++    group?: GroupDrag;
++    column?: { from: number; index: number };
++    extractedMarkdown?: Map<number, number>;
++};
++
++type PreviewLayout = {
++    preview: Preview;
++    rows: PreviewRow[];
++    from: number;
++    to: number;
++    left: number;
++    top: number;
++    width: number;
++    height: number;
++    flowLeft: number;
++    flowTop: number;
++    flowWidth: number;
++    flowClass: string;
++    flowStyle: Pick<CSSStyleDeclaration, 'paddingLeft' | 'paddingRight' | 'whiteSpace' | 'overflowWrap' | 'wordBreak'>;
++    listIndentPx: number | null;
++    scrollTop: number;
++    previousTops: Map<string, number>;
++};
++
++type PaintedPreview = Pick<PreviewLayout, 'preview' | 'from' | 'to' | 'flowWidth' | 'listIndentPx' | 'scrollTop'> & {
++    rows: Map<string, HTMLElement>;
++};
++
++const draggedRows = new WeakMap<Doc, PreviewRow[]>();
++
++function previewRowKey(row: PreviewRow, doc: Doc): string {
++    return (row.doc === doc ? 'local:' : 'source:') + row.from;
++}
++
++function makePreview(
++    doc: Text, edit: DocEdit, sourceDoc: Doc,
++    options: { group?: GroupDrag; columns?: ColumnDrop; extractedColumn?: Block } = {},
++): Preview {
++    const changes = ChangeSet.of(edit.changes, doc.length);
++    const projected = changes.apply(doc);
++    const changed: Preview['changed'] = [];
++    const { group, columns, extractedColumn } = options;
++    const origin = extractedColumn && readColumnsAt(sourceDoc, extractedColumn.lines.startLine);
++    const remaining = origin?.columns.filter((_, index) => index !== extractedColumn?.columnIndex);
++    const remainder = remaining ? formatColumns(remaining) : '';
++    const extractedMarkdown = origin ? new Map<number, number>() : undefined;
++    const addMarkdownRange = (from: number, text: string, moved: boolean) => {
++        const first = text.search(/\S/);
++        if (first === -1) return;
++        const start = from + first;
++        const end = from + text.trimEnd().length;
++        if (moved) changed.push({ from: start, to: end });
++        extractedMarkdown?.set(projected.lineAt(start).number, projected.lineAt(end - 1).number);
++    };
++    changes.iterChanges((fromA, toA, from, to, insert) => {
++        const text = insert.toString();
++        if (origin && sourceDoc === doc && fromA === origin.from && toA === origin.to && text.endsWith(remainder)) {
++            // A drop immediately above the layout can combine the insertion
++            // and the old fence's replacement into a single text change.
++            const split = text.length - remainder.length;
++            addMarkdownRange(from, text.slice(0, split), true);
++            if (remaining?.length === 1) addMarkdownRange(to - remainder.length, remainder, false);
++        } else {
++            addMarkdownRange(from, text, true);
++        }
++    }, !!extractedMarkdown);
++    const column = (columns?.inside || columns?.returnSlot)
++        ? { from: changes.mapPos(doc.line(columns.target.lines.startLine).from, -1), index: columns.index }
++        : undefined;
++    return { edit, sourceDoc, changes, doc: projected, changed, group, column, extractedMarkdown };
++}
++
++/** Read the rendered rows, including live preview blocks such as callouts and tables. */
++function renderedRows(view: EditorView): PreviewRow[] {
++    const { doc } = view.state;
++    const rows: PreviewRow[] = [];
++    for (const node of Array.from(view.contentDOM.children)) {
++        const element = node as HTMLElement;
++        const lineElement = element.classList.contains('cm-line');
++        if (!lineElement && !element.classList.contains('cm-embed-block')) continue;
++        const block = view.lineBlockAt(view.posAtDOM(element));
++        const first = doc.lineAt(block.from);
++        const last = doc.lineAt(Math.max(block.from, block.to - 1));
++        rows.push({
++            doc,
++            from: first.from,
++            lines: last.number - first.number + 1,
++            text: doc.sliceString(first.from, last.to),
++            node: element,
++        });
++    }
++    return rows;
++}
++
++function paintRow(row: PreviewRow | undefined, text: string, owner: Document): HTMLElement {
++    if (!row) {
++        const line = owner.createElement('div');
++        line.className = 'cm-line d-live-preview-plain';
++        if (text) line.textContent = text;
++        else line.append(owner.createElement('br'));
++        return line;
++    }
++    const element = owner.importNode(row.node, true);
++    element.classList.remove(
++        DRAG_SOURCE_LINE_CLASS, DROP_SEAM_CLASS, DROP_SEAM_BELOW_CLASS, DROP_SEAM_TOP_CLASS, 'cm-active', 'cm-activeLine',
++    );
++    element.removeAttribute('id');
++    for (const child of Array.from(element.querySelectorAll('[id]'))) child.removeAttribute('id');
++    return element;
++}
++
++function previewListKey(line: ParsedLine): string | null {
++    if (line.quote.depth || line.marker?.kind !== 'list') return null;
++    return JSON.stringify([line.marker.markerType, line.marker.checked, line.body]);
++}
++
++/** Keep the live editor's inline markup when only a list's level or number changes. */
++function updatePreviewList(element: HTMLElement, before: ParsedLine, after: ParsedLine, indentPx: number): void {
++    const oldLevel = Math.floor(before.indent.width / LIST_INDENT_UNIT) + 1;
++    const level = Math.floor(after.indent.width / LIST_INDENT_UNIT) + 1;
++    const owner = element.ownerDocument;
++    if (oldLevel !== level || before.indent.raw !== after.indent.raw) {
++        element.classList.replace('HyperMD-list-line-' + oldLevel, 'HyperMD-list-line-' + level);
++        for (const token of Array.from(element.querySelectorAll('.cm-list-' + oldLevel))) {
++            token.classList.replace('cm-list-' + oldLevel, 'cm-list-' + level);
++        }
++        element.querySelector(':scope > .cm-hmd-list-indent')?.remove();
++        if (after.indent.raw) {
++            const indent = owner.createElement('span');
++            indent.className = 'cm-hmd-list-indent cm-hmd-list-indent-' + (level - 1);
++            for (const piece of after.indent.raw.match(/\t| {1,4}/g) ?? []) {
++                const part = owner.createElement('span');
++                part.className = 'cm-indent';
++                part.textContent = piece;
++                indent.append(part);
++            }
++            element.prepend(indent);
++        }
++        const padding = parseFloat(element.style.paddingInlineStart);
++        if (Number.isFinite(padding)) {
++            const width = Math.max(0, padding + (level - oldLevel) * indentPx);
++            element.style.paddingInlineStart = width + 'px';
++            element.style.textIndent = -width + 'px';
++        }
++    }
++    const number = element.querySelector('.list-number');
++    if (number && after.marker?.kind === 'list') number.textContent = after.marker.text;
++}
++
++/** A passive projection of the viewport. Pointer hit-testing stays on the actual editor. */
++const liveDropPreview = (groupDrags: WeakMap<EditorView, GroupDrag>, app?: App): Extension => ViewPlugin.fromClass(
++    class {
++        private preview: Preview | null = null;
++        private sourceDoc: Doc | null = null;
++        private captureSource: LineRange[] | null = null;
++        private layer: HTMLElement | null = null;
++        private flow: HTMLElement | null = null;
++        private painted: PaintedPreview | null = null;
++        private previewRenderer: Component | null = null;
++
++        constructor(private readonly view: EditorView) {
++            view.scrollDOM.addEventListener('scroll', this.measure, { passive: true });
++        }
++
++        update(update: ViewUpdate): void {
++            if (update.docChanged) this.show(null);
++            for (const transaction of update.transactions) {
++                for (const effect of transaction.effects) {
++                    if (effect.is(dragTransitionEffect)) {
++                        for (const output of effect.value.outputs) this.consume(output);
++                    }
++                }
++            }
++            if (update.viewportChanged || update.geometryChanged) this.measure();
++        }
++
++        destroy(): void {
++            this.view.scrollDOM.removeEventListener('scroll', this.measure);
++            groupDrags.delete(this.view);
++            this.clearCapture();
++            this.show(null);
++        }
++
++        private consume(output: PipelineOutput): void {
++            if (output.type === 'drag_source_changed' && output.selection && output.sourceDoc === this.view.state.doc) {
++                this.sourceDoc = output.sourceDoc;
++                this.captureSource = moveSelectionLineRanges(output.sourceDoc, output.selection);
++                this.measure();
++            } else if (output.type === 'drag_over') {
++                const { doc } = this.view.state;
++                const edit = output.drop.edits?.find(candidate => candidate.doc === doc);
++                if (edit && output.sourceDoc === doc && !draggedRows.has(output.sourceDoc)) {
++                    this.sourceDoc = output.sourceDoc;
++                    this.captureSource = moveSelectionLineRanges(output.sourceDoc, output.selection);
++                }
++                const group = groupDrags.get(this.view);
++                if (!edit && group?.selection === output.selection && group.press.doc === doc &&
++                    output.drop.position?.doc === doc && !output.drop.position.columns) {
++                    if (this.preview?.group !== group) this.show(makePreview(doc, { doc, changes: [] }, doc, { group }));
++                    else this.flow?.style.setProperty(GROUP_DRAG_OFFSET, group.offsetY + 'px');
++                    return;
++                }
++                if (edit !== this.preview?.edit) {
++                    const position = output.drop.position;
++                    const columns = position?.doc === doc ? position.columns : undefined;
++                    const source = output.selection.blocks[0];
++                    const extractedColumn = position && !position.columns && source?.columnIndex !== undefined ? source : undefined;
++                    this.show(edit ? makePreview(doc, edit, output.sourceDoc, { columns, extractedColumn }) : null);
++                }
++            } else if (output.type === 'dropped' || output.type === 'cancelled' || output.type === 'terminal') {
++                groupDrags.delete(this.view);
++                this.clearCapture();
++                this.show(null);
++            }
++        }
++
++        private clearCapture(): void {
++            if (this.sourceDoc) draggedRows.delete(this.sourceDoc);
++            this.sourceDoc = null;
++            this.captureSource = null;
++        }
++
++        private show(preview: Preview | null): void {
++            this.preview = preview;
++            if (preview) this.measure();
++            else {
++                this.layer?.remove();
++                this.previewRenderer?.unload();
++                this.previewRenderer = null;
++                this.layer = null;
++                this.flow = null;
++                this.painted = null;
++                columnPreviewRows.delete(this.view);
++            }
++        }
++
++        private readonly measure = (): void => {
++            if (!this.preview && !this.captureSource) return;
++            this.view.requestMeasure({
++                key: this,
++                read: (view) => {
++                    const rows = renderedRows(view);
++                    const ranges = this.captureSource;
++                    if (ranges && this.sourceDoc === view.state.doc) {
++                        const sourceRows = rows.filter(row => isLineNumberInRanges(view.state.doc.lineAt(row.from).number, ranges));
++                        draggedRows.set(view.state.doc, sourceRows.map(row => ({ ...row, node: row.node.cloneNode(true) as HTMLElement })));
++                        this.captureSource = null;
++                    }
++                    return this.preview && this.layout(view, rows, this.preview);
++                },
++                write: (layout) => {
++                    if (layout && this.preview === layout.preview) this.draw(layout);
++                },
++            });
++        };
++
++        private layout(view: EditorView, rows: PreviewRow[], preview: Preview): PreviewLayout {
++            const frame = view.dom.getBoundingClientRect();
++            const scroll = view.scrollDOM.getBoundingClientRect();
++            const content = view.contentDOM.getBoundingClientRect();
++            const win = view.dom.ownerDocument.defaultView!;
++            const css = win.getComputedStyle(view.contentDOM);
++            const scrollLeft = scroll.left + view.scrollDOM.clientLeft;
++            const viewportTop = scroll.top + view.scrollDOM.clientTop;
++            // The inline title and properties live above the editable content.
++            const top = Math.max(viewportTop, content.top);
++            const height = Math.max(0, viewportTop + view.scrollDOM.clientHeight - top);
++            const start = view.lineBlockAtHeight(top - view.documentTop);
++            const sourceFrom = view.state.doc.lineAt(start.from).from;
++            const from = preview.doc.lineAt(preview.changes.mapPos(sourceFrom, -1)).number;
++            const visibleRows = Math.ceil(height / Math.max(view.defaultLineHeight, 1));
++            const scrollTop = view.scrollDOM.scrollTop;
++            const previousTops = new Map<string, number>();
++            const painted = this.painted;
++            if (
++                preview !== painted?.preview &&
++                (!painted || (painted.scrollTop === scrollTop && painted.flowWidth === content.width)) &&
++                !win.matchMedia?.('(prefers-reduced-motion: reduce)').matches
++            ) {
++                const previousRows = painted?.rows ??
++                    rows.map(row => [previewRowKey(row, view.state.doc), row.node] as const);
++                for (const [key, node] of previousRows) previousTops.set(key, node.getBoundingClientRect().top);
++            }
++            return {
++                preview, rows, from,
++                to: Math.min(preview.doc.lines, from + visibleRows + 8),
++                left: scrollLeft - frame.left,
++                top: top - frame.top,
++                width: view.scrollDOM.clientWidth,
++                height,
++                flowLeft: content.left - scrollLeft,
++                flowTop: view.documentTop + start.top - top,
++                flowWidth: content.width,
++                flowClass: view.contentDOM.className + ' d-live-preview-flow',
++                flowStyle: {
++                    paddingLeft: css.paddingLeft,
++                    paddingRight: css.paddingRight,
++                    whiteSpace: css.whiteSpace,
++                    overflowWrap: css.overflowWrap,
++                    wordBreak: css.wordBreak,
++                },
++                listIndentPx: view.dom.closest('.is-live-preview') ? listIndentStepPx(view) : null,
++                scrollTop,
++                previousTops,
++            };
++        }
++
++        private draw(layout: PreviewLayout): void {
++            const owner = this.view.dom.ownerDocument;
++            if (!this.layer) {
++                this.layer = owner.createElement('div');
++                this.layer.className = 'd-live-preview';
++                this.layer.setAttribute('aria-hidden', 'true');
++                this.layer.inert = true;
++                this.flow = owner.createElement('div');
++                this.layer.append(this.flow);
++                this.view.dom.append(this.layer);
++            }
++            const flow = this.flow!;
++            const { preview } = layout;
++            Object.assign(this.layer.style, {
++                left: layout.left + 'px', top: layout.top + 'px', width: layout.width + 'px', height: layout.height + 'px',
++            });
++            flow.className = layout.flowClass;
++            flow.style.setProperty(GROUP_DRAG_OFFSET, (preview.group?.offsetY ?? 0) + 'px');
++            Object.assign(flow.style, {
++                left: layout.flowLeft + 'px', top: layout.flowTop + 'px', width: layout.flowWidth + 'px',
++                ...layout.flowStyle,
++            });
++            const painted = this.painted;
++            if (
++                painted?.preview === preview && painted.from === layout.from && painted.to === layout.to &&
++                painted.flowWidth === layout.flowWidth && painted.listIndentPx === layout.listIndentPx
++            ) {
++                painted.scrollTop = layout.scrollTop;
++                return;
++            }
++            const currentRows = new Map(layout.rows.map(row => [row.from, row]));
++            const byText = new Map<string, PreviewRow[]>();
++            const lists = new Map<string, { row: PreviewRow; parsed: ParsedLine }>();
++            const tabSize = this.view.state.facet(EditorState.tabSize);
++            for (const row of [...(draggedRows.get(preview.sourceDoc) ?? []), ...layout.rows]) {
++                const first = row.text.split('\n', 1)[0] ?? '';
++                const templates = byText.get(first) ?? [];
++                templates.push(row);
++                byText.set(first, templates);
++                if (layout.listIndentPx !== null && row.lines === 1 && row.node.classList.contains('HyperMD-list-line')) {
++                    const parsed = parseLine(first, tabSize);
++                    const key = previewListKey(parsed);
++                    if (key && !lists.has(key)) lists.set(key, { row, parsed });
++                }
++            }
++
++            const fragment = owner.createDocumentFragment();
++            const nextRows = new Map<string, HTMLElement>();
++            const targetRows: ColumnPreviewRow[] = [];
++            const insertedRows: HTMLElement[] = [];
++            const highlightRuns: HTMLElement[][] = [];
++            let highlightRun: HTMLElement[] | null = null;
++            const previous = preview.changes.invertedDesc;
++            const baseDoc = this.view.state.doc;
++            this.previewRenderer?.unload();
++            this.previewRenderer = null;
++            const extracted = app && layout.listIndentPx !== null ? preview.extractedMarkdown : undefined;
++            for (let index = layout.from; index <= layout.to;) {
++                const line = preview.doc.line(index);
++                const normal = currentRows.get(previous.mapPos(line.from, 1));
++                const matches = (row: PreviewRow): boolean => {
++                    const last = index + row.lines - 1;
++                    return last <= preview.doc.lines && preview.doc.sliceString(line.from, preview.doc.line(last).to) === row.text;
++                };
++                const template = normal && matches(normal) ? normal : byText.get(line.text)?.find(matches);
++                const parsed = !template && layout.listIndentPx !== null ? parseLine(line.text, tabSize) : null;
++                const listKey = parsed && previewListKey(parsed);
++                const list = listKey ? lists.get(listKey) : undefined;
++                const sourceRow = template ?? list?.row;
++                const extractedEnd = extracted?.get(index);
++                const columns = app && extractedEnd === undefined && !template && isColumnsOpening(line.text)
++                    ? readColumnsAt(preview.doc, index)
++                    : null;
++                // Collapsing the old fence can also reveal blocks beneath the
++                // original viewport that have no rendered row to copy yet.
++                const markdownEnd = extractedEnd ?? (extracted && !columns && !sourceRow && line.text.trim()
++                    ? columnTargetAt(preview.doc, index, tabSize)?.lines.endLine ?? index
++                    : undefined);
++                const targetPane = preview.column?.from === line.from ? preview.column.index : undefined;
++                const end = columns?.endLine ?? markdownEnd ?? index + (template?.lines ?? 1) - 1;
++                const to = preview.doc.line(end).to;
++                const element = columns && app
++                    ? this.columnPreview(app, owner, columns.columns, targetPane)
++                    : app && markdownEnd !== undefined
++                        ? this.markdownPreview(app, owner, preview.doc.sliceString(line.from, to))
++                        : paintRow(sourceRow, line.text, owner);
++                if (list && parsed && layout.listIndentPx !== null && markdownEnd === undefined) {
++                    updatePreviewList(element, list.parsed, parsed, layout.listIndentPx);
++                }
++                if (preview.group && isLineNumberInRanges(index, preview.group.ranges)) {
++                    element.classList.add(PREVIEW_HIGHLIGHT_CLASS, LIFTED_ROW_CLASS);
++                }
++                if (preview.changed.some(range => range.from <= to && range.to > line.from)) {
++                    // Column drops identify the destination with a divider or a pane outline.
++                    if (!columns) element.classList.add(PREVIEW_HIGHLIGHT_CLASS);
++                    if (!highlightRun) {
++                        highlightRun = [];
++                        highlightRuns.push(highlightRun);
++                    }
++                    highlightRun.push(element);
++                } else {
++                    highlightRun = null;
++                }
++                if (sourceRow && markdownEnd === undefined && (element.textContent || sourceRow.lines > 1)) {
++                    const key = previewRowKey(sourceRow, this.view.state.doc);
++                    if (!nextRows.has(key)) nextRows.set(key, element);
++                }
++                // Template matching can clone identical text from a different
++                // block. Only unchanged positions in the edit identify a
++                // destination in the real document.
++                const original = line.text.trim() ? previous.mapPos(line.from, 1, MapMode.TrackAfter) : null;
++                if (original !== null) {
++                    const source = baseDoc.lineAt(original);
++                    if (source.from === original) {
++                        targetRows.push({
++                            line: source.number,
++                            node: element,
++                            grid: isColumnsOpening(source.text) ? element.querySelector('.d-columns-grid') : null,
++                        });
++                    }
++                } else if (!columns && line.text.trim()) {
++                    insertedRows.push(element);
++                }
++                fragment.append(element);
++                index = end + 1;
++            }
++            flow.replaceChildren(fragment);
++            columnPreviewRows.set(this.view, { doc: baseDoc, rows: targetRows, insertedRows });
++            this.painted = {
++                preview, rows: nextRows, from: layout.from, to: layout.to,
++                flowWidth: layout.flowWidth, listIndentPx: layout.listIndentPx, scrollTop: layout.scrollTop,
++            };
++            this.animateRows(nextRows, layout.previousTops, highlightRuns);
++        }
++
++        private columnPreview(
++            app: App, owner: Document, columns: Parameters<typeof createColumnGrid>[1], targetPane?: number,
++        ): HTMLElement {
++            // Match the committed Live Preview code widget so theme styles
++            // for embedded Markdown also apply while dragging.
++            const root = owner.createElement('div');
++            root.classList.add('d-columns-pending', 'cm-preview-code-block', 'cm-embed-block', 'markdown-rendered', 'cm-lang-' + COLUMNS_LANGUAGE);
++            root.contentEditable = 'false';
++            const block = owner.createElement('div');
++            block.className = 'block-language-' + COLUMNS_LANGUAGE;
++            root.append(block);
++            const { panes, bodies } = createColumnGrid(block, columns);
++            for (const [index, pane] of panes.entries()) {
++                pane.classList.toggle('is-drop-target', index === targetPane);
++                this.renderMarkdown(app, columns[index].markdown, bodies[index]);
++            }
++            return root;
++        }
++
++        private markdownPreview(app: App, owner: Document, markdown: string): HTMLElement {
++            const element = owner.createElement('div');
++            element.className = 'd-live-preview-markdown markdown-rendered';
++            this.renderMarkdown(app, markdown, element);
++            return element;
++        }
++
++        private renderMarkdown(app: App, markdown: string, body: HTMLElement): void {
++            if (!this.previewRenderer) {
++                this.previewRenderer = new Component();
++                this.previewRenderer.load();
++            }
++            const file = this.view.state.field(editorInfoField, false)?.file;
++            void MarkdownRenderer.render(app, markdown, body, file?.path ?? '', this.previewRenderer);
++        }
++
++        private animateRows(
++            rows: Map<string, HTMLElement>, previous: Map<string, number>, highlightRuns: HTMLElement[][],
++        ): void {
++            if (!previous.size) return;
++            // Measure all final positions before starting any of the animations.
++            const offsets = new Map<HTMLElement, number>();
++            for (const [key, node] of rows) {
++                const top = previous.get(key);
++                if (top === undefined || node.classList.contains(LIFTED_ROW_CLASS)) continue;
++                offsets.set(node, top - node.getBoundingClientRect().top);
++            }
++            // Blank rows have no reliable text identity. Move each highlighted
++            // run together so its fill and edge stay joined during animation.
++            for (const run of highlightRuns) {
++                const anchor = run.find(row => offsets.has(row));
++                if (!anchor) continue;
++                const offset = offsets.get(anchor)!;
++                for (const row of run) offsets.set(row, offset);
++            }
++            for (const [node, offset] of offsets) {
++                if (Math.abs(offset) < 1 || typeof node.animate !== 'function') continue;
++                node.animate(
++                    [{ transform: 'translateY(' + offset + 'px)' }, { transform: 'translateY(0)' }],
++                    { duration: 150, easing: 'cubic-bezier(0.2, 0.75, 0.3, 1)' },
++                );
++            }
++        }
++    },
++);
+diff --git a/src/platform/obsidian/column-editor.ts b/src/platform/obsidian/column-editor.ts
+new file mode 100644
+index 0000000..59241dd
+--- /dev/null
++++ b/src/platform/obsidian/column-editor.ts
+@@ -0,0 +1,167 @@
++import { EditorSelection, type EditorState, type Extension, Prec, type Range, StateField, Transaction } from '@codemirror/state';
++import { Decoration, type DecorationSet, EditorView, keymap } from '@codemirror/view';
++import { BlockType, detectBlock, parseLine } from 'md-dragger/domain';
++import { type App, type Component, type Editor, editorInfoField, type MarkdownFileInfo, type Workspace } from 'obsidian';
++
++type ColumnEditorOwner = MarkdownFileInfo & { syncScroll(): void };
++type NativeMarkdownEditor = Component & {
++    cm: EditorView;
++    editor: Editor;
++    parseFrontmatter: boolean;
++    sourceMode: boolean;
++    set(markdown: string, clear: boolean): void;
++    destroy(): void;
++    getDynamicExtensions(): Extension[];
++    onUpdate(): void;
++};
++type NativeMarkdownEditorConstructor = {
++    new (app: App, container: HTMLElement, owner: ColumnEditorOwner): NativeMarkdownEditor;
++    prototype?: NativeMarkdownEditor;
++};
++type NativeEditorOwner = MarkdownFileInfo & { editMode?: NativeMarkdownEditor };
++type EditorWorkspace = Workspace & {
++    editorExtensions: readonly Extension[];
++    unsetActiveEditor(owner: MarkdownFileInfo): void;
++};
++
++const spacedBlocks = new Set([BlockType.Paragraph, BlockType.Heading, BlockType.ListItem]);
++
++function blockSpacing({ doc, tabSize }: EditorState): DecorationSet {
++    const ranges: Range<Decoration>[] = [];
++    let previous = doc.line(1);
++    for (let number = 2; number <= doc.lines; number++) {
++        const line = doc.line(number);
++        if (/^[ \t]*$/.test(line.text)) continue;
++        const blankRows = number - previous.number - 1;
++        if (blankRows > 0) {
++            const before = parseLine(previous.text, tabSize);
++            const after = parseLine(line.text, tabSize);
++            const beforeType = detectBlock(doc, previous.number, { tabSize })?.type;
++            const afterType = detectBlock(doc, number, { tabSize })?.type;
++            const separateBlock = before.marker?.kind !== 'list' || after.marker?.kind !== 'list' ||
++                before.marker.markerType !== after.marker.markerType || before.indent.width > after.indent.width;
++            if (beforeType && afterType && spacedBlocks.has(beforeType) && spacedBlocks.has(afterType) &&
++                afterType !== BlockType.Heading && separateBlock &&
++                before.quote.depth === 0 && after.quote.depth === 0 && after.indent.width < 4 &&
++                (before.indent.width < 4 || beforeType === BlockType.ListItem)) {
++                // Share the rendered gap among the source's editable blank rows.
++                const gap = Decoration.line({
++                    class: 'd-columns-block-gap',
++                    attributes: { style: '--d-columns-gap-rows: ' + blankRows },
++                });
++                for (let row = previous.number + 1; row < number; row++) {
++                    ranges.push(gap.range(doc.line(row).from));
++                }
++            }
++        }
++        previous = line;
++    }
++    return Decoration.set(ranges);
++}
++
++const columnBlockSpacing = StateField.define<DecorationSet>({
++    create: blockSpacing,
++    update: (spacing, { docChanged, startState, state }) =>
++        docChanged || startState.tabSize !== state.tabSize ? blockSpacing(state) : spacing,
++    provide: field => EditorView.decorations.from(field),
++});
++
++function moveIntoBlockGap(view: EditorView, forward: boolean, extend: boolean): boolean {
++    const { doc, selection } = view.state;
++    const cursor = selection.main;
++    if (view.composing || selection.ranges.length !== 1 || (!extend && !cursor.empty)) return false;
++    const line = doc.lineAt(cursor.head);
++    const adjacent = line.number + (forward ? 1 : -1);
++    if (adjacent < 1 || adjacent > doc.lines) return false;
++    const next = doc.line(adjacent);
++    let isGap = false;
++    view.state.field(columnBlockSpacing).between(next.from, next.from, () => { isGap = true; });
++    if (!isGap || !view.coordsAtPos(next.from, 1)) return false;
++    if (view.moveToLineBoundary(cursor, forward).head !== (forward ? line.to : line.from)) return false;
++
++    // The native arrow commands use a pixel step that can skip compact rows.
++    const coords = view.coordsAtPos(cursor.head);
++    const goal = cursor.goalColumn ?? (coords && coords.left - view.contentDOM.getBoundingClientRect().left) ?? undefined;
++    view.dispatch({
++        selection: extend ? EditorSelection.range(cursor.anchor, next.from, goal) : EditorSelection.cursor(next.from, 0, undefined, goal),
++        scrollIntoView: true,
++        userEvent: 'select',
++    });
++    return true;
++}
++
++const columnGapKeys = Prec.highest(keymap.of([
++    { key: 'ArrowUp', run: view => moveIntoBlockGap(view, false, false), shift: view => moveIntoBlockGap(view, false, true) },
++    { key: 'ArrowDown', run: view => moveIntoBlockGap(view, true, false), shift: view => moveIntoBlockGap(view, true, true) },
++]));
++
++const columnMarkup = EditorView.updateListener.of(({ view, selectionSet, docChanged, focusChanged }) => {
++    if (!selectionSet && !docChanged && !focusChanged) return;
++    // Keep the rendered text in place until the caret enters a Markdown marker.
++    const onMarkup = view.state.selection.ranges.some(({ head }) => {
++        const { node } = view.domAtPos(head, 1);
++        const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
++        const marker = element?.closest('.cm-formatting');
++        return !!marker && head < view.posAtDOM(marker, 0) + (marker.textContent?.length ?? 0);
++    });
++    view.dom.classList.toggle('d-columns-show-markup', onMarkup);
++});
++
++export function openColumnEditor(
++    app: App, container: HTMLElement, parent: EditorView, markdown: string, offset: number,
++): { view: EditorView; close(): void } {
++    // The shared base of note and embed editors provides Live Preview without
++    // the note view's title, properties, or autosave.
++    const parentOwner = parent.state.field<NativeEditorOwner>(editorInfoField, false);
++    const parentEditor = parentOwner?.editMode;
++    if (!parentOwner || parentEditor?.cm !== parent) throw new Error('The host Markdown editor is unavailable');
++    const NativeEditor = Object.getPrototypeOf(parentEditor.constructor) as NativeMarkdownEditorConstructor;
++    if (typeof NativeEditor.prototype?.getDynamicExtensions !== 'function') {
++        throw new Error('The native Markdown editor base is unavailable');
++    }
++    const workspace = app.workspace as EditorWorkspace;
++    let initialized = false;
++    const owner: ColumnEditorOwner = {
++        app,
++        hoverPopover: null,
++        get file() { return initialized ? parentOwner.file : null; },
++        syncScroll() {},
++    };
++    const editor = new class extends NativeEditor {
++        override getDynamicExtensions(): Extension[] {
++            // Notebook extensions operate on the whole note. The column is
++            // an isolated buffer and only needs the native editor extensions.
++            const native = super.getDynamicExtensions().filter(extension => !workspace.editorExtensions.includes(extension));
++            return [...native, columnBlockSpacing, columnGapKeys, columnMarkup];
++        }
++
++        override onUpdate(): void {
++            // The outer editor publishes changes when the buffer is saved.
++        }
++    }(app, container, owner);
++    const close = () => {
++        editor.destroy();
++        editor.unload();
++        workspace.unsetActiveEditor(owner);
++    };
++    try {
++        editor.load();
++        editor.parseFrontmatter = false;
++        editor.sourceMode = false;
++        // Initialize with no file so Obsidian doesn't restore the note's undo
++        // history into the column. Resolve links in the note once initialized.
++        editor.set('', true);
++        owner.editor = editor.editor;
++        initialized = true;
++        editor.cm.contentDOM.setAttribute('aria-label', '本栏 Markdown');
++        editor.cm.dispatch({
++            changes: { from: 0, insert: markdown },
++            selection: { anchor: offset },
++            annotations: Transaction.addToHistory.of(false),
++        });
++        return { view: editor.cm, close };
++    } catch (error) {
++        close();
++        throw error;
++    }
++}
+diff --git a/src/plugin/columns.ts b/src/plugin/columns.ts
+new file mode 100644
+index 0000000..cb89886
+--- /dev/null
++++ b/src/plugin/columns.ts
+@@ -0,0 +1,413 @@
++import { Transaction } from '@codemirror/state';
++import { EditorView } from '@codemirror/view';
++import {
++    type App, Component, MarkdownRenderChild, MarkdownRenderer, Modal, Notice, type Plugin, Scope, setIcon,
++} from 'obsidian';
++import { HANDLE_CLASS, elementTarget } from 'md-dragger/adapter/codemirror';
++import { type Column, type ColumnBlock, COLUMNS_LANGUAGE, formatColumns, parseColumns, readColumnsAt } from 'md-dragger/domain';
++import { openColumnEditor } from '../platform/obsidian/column-editor';
++
++export const COLUMN_GRIP = 'd-columns-grip';
++
++export function columnsAtElement(view: EditorView, element: HTMLElement): ColumnBlock | null {
++    const widget = element.closest<HTMLElement>('.cm-embed-block');
++    if (!widget || !view.contentDOM.contains(widget)) return null;
++    const pos = view.lineBlockAt(view.posAtDOM(widget)).from;
++    return readColumnsAt(view.state.doc, view.state.doc.lineAt(pos).number);
++}
++
++function columnWidths(grid: HTMLElement, columns: readonly Column[]): void {
++    grid.style.setProperty('--d-columns-tracks', columns.map(column => 'minmax(0, ' + column.weight + 'fr)').join(' 12px '));
++}
++
++export function createColumnGrid(container: HTMLElement, columns: readonly Column[]): {
++    grid: HTMLElement;
++    panes: HTMLElement[];
++    bodies: HTMLElement[];
++    separators: HTMLElement[];
++} {
++    container.classList.add('d-columns-frame');
++    const grid = container.ownerDocument.createElement('div');
++    grid.className = 'd-columns-grid';
++    container.append(grid);
++    columnWidths(grid, columns);
++    const panes: HTMLElement[] = [];
++    const bodies: HTMLElement[] = [];
++    const separators: HTMLElement[] = [];
++    columns.forEach((_, index) => {
++        if (index) {
++            const separator = grid.ownerDocument.createElement('div');
++            separator.className = 'd-columns-separator';
++            grid.append(separator);
++            separators.push(separator);
++        }
++        const pane = grid.ownerDocument.createElement('div');
++        pane.className = 'd-columns-pane';
++        const body = grid.ownerDocument.createElement('div');
++        body.className = 'd-columns-markdown markdown-rendered';
++        pane.append(body);
++        grid.append(pane);
++        panes.push(pane);
++        bodies.push(body);
++    });
++    return { grid, panes, bodies, separators };
++}
++
++export function registerColumns(plugin: Plugin): void {
++    plugin.registerMarkdownCodeBlockProcessor(COLUMNS_LANGUAGE, (source, element, context) => {
++        const columns = parseColumns(source);
++        if (!columns) {
++            const code = element.createEl('pre').createEl('code');
++            code.textContent = source;
++            return;
++        }
++        context.addChild(new ColumnsView(element, plugin.app, context.sourcePath, columns));
++    });
++}
++
++type Resize = {
++    separator: HTMLElement;
++    pointerId: number;
++    index: number;
++    x: number;
++    width: number;
++    fraction: number;
++    columns: Column[];
++};
++
++type InlineColumnEdit = {
++    index: number;
++    container: HTMLElement;
++    editor: ReturnType<typeof openColumnEditor>;
++    scope: Scope;
++};
++type DraftLocation = { view: EditorView; from: number; original: string };
++type RenderedPane = { body: HTMLElement; renderer: Component | null; markdown: string };
++
++class ColumnsView extends MarkdownRenderChild {
++    private resize: Resize | null = null;
++    private grid!: HTMLElement;
++    private panes: HTMLElement[] = [];
++    private rendered: RenderedPane[] = [];
++    private drafts = new Map<number, string>();
++    private inlineEdit: InlineColumnEdit | null = null;
++    private draftLocation: DraftLocation | null = null;
++
++    constructor(
++        container: HTMLElement,
++        private readonly app: App,
++        private readonly path: string,
++        private readonly columns: Column[],
++    ) {
++        super(container);
++    }
++
++    onload(): void {
++        const { grid, panes, bodies, separators } = createColumnGrid(this.containerEl, this.columns);
++        this.grid = grid;
++        this.panes = panes;
++        const nested = !!this.containerEl.parentElement?.closest('.d-columns-pane');
++        panes.forEach((pane, index) => {
++            this.rendered[index] = { body: bodies[index], renderer: null, markdown: '' };
++            this.renderPane(index);
++            if (!nested) {
++                pane.classList.add('has-column-editor');
++                // A click in another pane can take focus without leaving the layout.
++                pane.tabIndex = -1;
++                this.registerDomEvent(pane, 'click', event => this.editFromPointer(index, event));
++                this.addControls(pane, index);
++            }
++        });
++        if (!nested) {
++            separators.forEach((separator, index) => this.addSeparator(separator, index));
++            this.registerDomEvent(grid, 'focusout', event => {
++                if (!this.inlineEdit && !grid.contains(event.relatedTarget as Node | null)) this.saveDrafts();
++            });
++            this.registerDomEvent(this.containerEl.ownerDocument, 'pointerdown', event => {
++                if (event.button !== 0 || (!this.inlineEdit && !this.drafts.size)) return;
++                if (!elementTarget(event)?.closest('.' + HANDLE_CLASS)) return;
++                // Save before the editor's drag handler captures source line numbers.
++                this.closeEditor(true);
++                this.saveDrafts();
++            }, true);
++        }
++        this.registerDomEvent(this.containerEl.ownerDocument, 'keydown', event => {
++            if (event.key !== 'Escape' || !this.resize) return;
++            event.preventDefault();
++            event.stopPropagation();
++            this.finishResize(false);
++        }, true);
++    }
++
++    onunload(): void {
++        this.finishResize(false);
++        this.closeEditor(true, false);
++        if (!this.drafts.size) return;
++        const insert = formatColumns(this.withDrafts(this.columns));
++        const location = this.draftLocation;
++        this.drafts.clear();
++        // A widget can unload during a CodeMirror update or when it is scrolled
++        // out of view. Only write after that update and against the same fence.
++        queueMicrotask(() => {
++            if (location) {
++                const { view, from, original } = location;
++                const to = from + original.length;
++                if (view.dom.isConnected && !view.state.readOnly && view.state.doc.sliceString(from, to) === original) {
++                    try {
++                        view.dispatch({ changes: { from, to, insert }, annotations: Transaction.userEvent.of('input') });
++                        return;
++                    } catch {
++                        // The editor was disposed before the draft could be written.
++                    }
++                }
++            }
++            new ColumnDraftModal(this.app, insert).open();
++        });
++    }
++
++    private markdown(index: number): string {
++        return this.drafts.get(index) ?? this.columns[index].markdown;
++    }
++
++    private renderPane(index: number): void {
++        const pane = this.rendered[index];
++        const markdown = this.markdown(index);
++        if (pane.renderer && pane.markdown === markdown) return;
++        if (pane.renderer) this.removeChild(pane.renderer);
++        pane.renderer = this.addChild(new Component());
++        pane.markdown = markdown;
++        pane.body.empty();
++        void MarkdownRenderer.render(this.app, markdown, pane.body, this.path, pane.renderer);
++    }
++
++    private editFromPointer(index: number, event: MouseEvent): void {
++        if (event.defaultPrevented || event.button !== 0 || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
++        const pane = this.panes[index];
++        const target = elementTarget(event);
++        if (!target) return;
++        const control = target.closest(
++            'a, button, input, textarea, select, summary, audio, video, iframe, [role="button"], [role="link"], [contenteditable="true"], .d-columns-actions',
++        );
++        if (control && pane.contains(control)) return;
++        const selection = pane.ownerDocument.getSelection();
++        if (selection && !selection.isCollapsed && pane.contains(selection.anchorNode)) return;
++        this.openEditor(index, event);
++    }
++
++    private openEditor(index: number, event?: MouseEvent): void {
++        const context = this.editableLayout();
++        if (!context || this.resize || this.inlineEdit?.index === index) return;
++        this.closeEditor(true);
++        const { view, block } = context;
++        this.draftLocation = { view, from: block.from, original: view.state.doc.sliceString(block.from, block.to) };
++        const pane = this.panes[index];
++        const { body } = this.rendered[index];
++        const markdown = this.markdown(index);
++        const offset = pointerOffset(body, markdown, event);
++        const container = pane.createDiv({ cls: 'd-columns-inline-editor' });
++        let editor: ReturnType<typeof openColumnEditor>;
++        try {
++            editor = openColumnEditor(this.app, container, view, markdown, offset);
++        } catch (error) {
++            container.remove();
++            console.error('Dragger: could not open the column editor', error);
++            new Notice('无法打开分栏实时预览，可用分栏右上角的代码按钮编辑 Markdown。');
++            return;
++        }
++        const scope = new Scope(this.app.scope);
++        this.inlineEdit = { index, container, editor, scope };
++        pane.classList.add('is-editing');
++        const finish = (save: boolean) => {
++            this.closeEditor(save);
++            this.saveDrafts();
++            if (pane.isConnected) pane.focus({ preventScroll: true });
++        };
++        scope.register(['Mod'], 'Enter', event => {
++            if (!container.contains(container.ownerDocument.activeElement) || event.isComposing || editor.view.composing) return;
++            finish(true);
++            return false;
++        });
++        this.app.keymap.pushScope(scope);
++
++        container.addEventListener('focusout', event => {
++            const next = event.relatedTarget as Node | null;
++            if (this.inlineEdit?.container !== container || container.contains(next)) return;
++            this.closeEditor(true);
++            if (!this.grid.contains(next)) this.saveDrafts();
++        });
++        container.addEventListener('keydown', event => {
++            event.stopPropagation();
++            if (event.isComposing || editor.view.composing || event.key !== 'Escape') return;
++            event.preventDefault();
++            finish(false);
++        });
++
++        editor.view.focus();
++    }
++
++    private closeEditor(keep: boolean, render = true): void {
++        if (!this.inlineEdit) return;
++        const { index, container, editor, scope } = this.inlineEdit;
++        this.inlineEdit = null;
++        this.app.keymap.popScope(scope);
++        if (keep) {
++            const markdown = editor.view.state.doc.toString();
++            if (markdown === this.columns[index].markdown) this.drafts.delete(index);
++            else this.drafts.set(index, markdown);
++        }
++        editor.close();
++        container.remove();
++        this.panes[index].classList.remove('is-editing');
++        if (render) this.renderPane(index);
++    }
++
++    private withDrafts(columns: Column[]): Column[] {
++        return columns.map((column, index) => ({ ...column, markdown: this.drafts.get(index) ?? column.markdown }));
++    }
++
++    private saveDrafts(): void {
++        if (this.drafts.size) this.save(this.columns);
++    }
++
++    private addControls(pane: HTMLElement, index: number): void {
++        const actions = pane.createDiv({ cls: 'd-columns-actions' });
++        const grip = actions.createDiv({
++            cls: HANDLE_CLASS + ' ' + COLUMN_GRIP,
++            attr: { 'aria-label': '拖动分栏', 'data-column-index': String(index), title: '拖动分栏' },
++        });
++        grip.createSpan({ cls: 'd-handle-core' });
++        const edit = actions.createEl('button', {
++            cls: 'd-columns-edit',
++            attr: { type: 'button', 'aria-label': '编辑本栏', title: '编辑本栏' },
++        });
++        setIcon(edit, 'pencil');
++        this.registerDomEvent(edit, 'click', () => this.openEditor(index));
++    }
++
++    private addSeparator(separator: HTMLElement, index: number): void {
++        separator.tabIndex = 0;
++        separator.setAttribute('role', 'separator');
++        separator.setAttribute('aria-orientation', 'vertical');
++        separator.setAttribute('aria-label', '调整相邻分栏宽度');
++        this.registerDomEvent(separator, 'pointerdown', event => {
++            if (this.resize || !event.isPrimary || event.button !== 0) return;
++            const left = this.panes[index].getBoundingClientRect().width;
++            const right = this.panes[index + 1].getBoundingClientRect().width;
++            if (left + right <= 0) return;
++            event.preventDefault();
++            this.resize = {
++                separator, pointerId: event.pointerId, index, x: event.clientX,
++                width: left + right, fraction: left / (left + right), columns: this.columns,
++            };
++            this.grid.classList.add('is-resizing');
++            separator.setPointerCapture(event.pointerId);
++        });
++        this.registerDomEvent(separator, 'pointermove', event => {
++            const resize = this.resize;
++            if (!resize || event.pointerId !== resize.pointerId) return;
++            if (event.clientX === resize.x) {
++                resize.columns = this.columns;
++            } else {
++                resize.columns = this.resized(index, resize.fraction + (event.clientX - resize.x) / resize.width);
++            }
++            columnWidths(this.grid, resize.columns);
++        });
++        this.registerDomEvent(separator, 'pointerup', event => {
++            if (event.pointerId === this.resize?.pointerId) this.finishResize(true);
++        });
++        this.registerDomEvent(separator, 'lostpointercapture', event => {
++            if (event.pointerId === this.resize?.pointerId) this.finishResize(false);
++        });
++        this.registerDomEvent(separator, 'keydown', event => {
++            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
++            event.preventDefault();
++            event.stopPropagation();
++            const { weight } = this.columns[index];
++            const fraction = weight / (weight + this.columns[index + 1].weight);
++            this.save(this.resized(index, fraction + (event.key === 'ArrowRight' ? .05 : -.05)));
++        });
++    }
++
++    private resized(index: number, fraction: number): Column[] {
++        const ratio = Math.min(.86, Math.max(.14, fraction));
++        const total = this.columns[index].weight + this.columns[index + 1].weight;
++        return this.columns.map((column, i) => {
++            if (i === index) return { ...column, weight: total * ratio };
++            if (i === index + 1) return { ...column, weight: total * (1 - ratio) };
++            return column;
++        });
++    }
++
++    private finishResize(commit: boolean): void {
++        const resize = this.resize;
++        if (!resize) return;
++        this.resize = null;
++        this.grid.classList.remove('is-resizing');
++        if (resize.separator.hasPointerCapture(resize.pointerId)) resize.separator.releasePointerCapture(resize.pointerId);
++        if (commit && resize.columns !== this.columns && this.save(resize.columns)) return;
++        columnWidths(this.grid, this.columns);
++    }
++
++    private editableLayout(): { view: EditorView; block: ColumnBlock } | null {
++        const editor = this.containerEl.closest<HTMLElement>('.markdown-source-view.is-live-preview .cm-editor');
++        const view = editor && EditorView.findFromDOM(editor);
++        if (!view || view.state.readOnly) return null;
++        const block = columnsAtElement(view, this.containerEl);
++        return block ? { view, block } : null;
++    }
++
++    private save(columns: Column[]): boolean {
++        const context = this.editableLayout();
++        if (!context || formatColumns(context.block.columns) !== formatColumns(this.columns)) {
++            new Notice(this.drafts.size ? '这处分栏已变化，草稿仍保留在栏内。' : '这处分栏已变化，请重新操作。');
++            return false;
++        }
++        this.closeEditor(true);
++        const { view, block } = context;
++        const insert = formatColumns(this.withDrafts(columns));
++        const drafts = this.drafts;
++        this.drafts = new Map();
++        try {
++            if (view.state.doc.sliceString(block.from, block.to) !== insert) {
++                view.dispatch({ changes: { from: block.from, to: block.to, insert }, annotations: Transaction.userEvent.of('input') });
++            }
++        } catch {
++            this.drafts = drafts;
++            new Notice('分栏未能保存，草稿仍保留在栏内。');
++            return false;
++        }
++        return true;
++    }
++}
++
++function pointerOffset(body: HTMLElement, markdown: string, event?: MouseEvent): number {
++    const range = event && body.ownerDocument.caretRangeFromPoint(event.clientX, event.clientY);
++    if (!range) return markdown.length;
++    const node = range.startContainer;
++    if (node.nodeType !== Node.TEXT_NODE || !body.contains(node)) return markdown.length;
++    const text = node.textContent;
++    if (!text?.trim()) return markdown.length;
++    const start = markdown.indexOf(text);
++    return start >= 0 && start === markdown.lastIndexOf(text) ? start + range.startOffset : markdown.length;
++}
++
++class ColumnDraftModal extends Modal {
++    constructor(app: App, private readonly markdown: string) {
++        super(app);
++    }
++
++    onOpen(): void {
++        this.setTitle('未保存的分栏草稿');
++        const input = this.contentEl.createEl('textarea', {
++            cls: 'd-columns-draft-textarea',
++            attr: { 'aria-label': '未保存的 Markdown', rows: '8', readonly: 'true' },
++        });
++        input.value = this.markdown;
++        input.focus();
++        input.select();
++    }
++
++    onClose(): void {
++        this.contentEl.empty();
++    }
++}
+diff --git a/src/plugin/handle-icons.spec.ts b/src/plugin/handle-icons.spec.ts
+index 7ab77cd..bf1b731 100644
+--- a/src/plugin/handle-icons.spec.ts
++++ b/src/plugin/handle-icons.spec.ts
+@@ -130,14 +130,17 @@ describe('handle icons', () => {
+         ).toThrow('Dragger: custom handle icon "missing" is not registered');
+     });
+ 
+-    it('keeps the selection checkbox unmasked for a custom icon', () => {
++    it('keeps the configured handle icon while the block is selected', () => {
+         const style = document.body.appendChild(document.createElement('style'));
+         style.textContent = fs.readFileSync('styles.css', 'utf8');
+         document.body.setAttribute('data-d-handle-icon', 'custom');
+         const handle = document.body.appendChild(document.createElement('div'));
+-        handle.className = 'md-dragger-handle is-selected';
++        handle.className = 'md-dragger-handle';
+         const core = handle.appendChild(document.createElement('span'));
+         core.className = 'd-handle-core';
+-        expect(window.getComputedStyle(core).getPropertyValue('mask')).toBe('none');
++        const mask = window.getComputedStyle(core).getPropertyValue('mask');
++        expect(mask).toContain('--d-custom-handle-icon');
++        handle.classList.add('is-selected', 'is-group-handle');
++        expect(window.getComputedStyle(core).getPropertyValue('mask')).toBe(mask);
+     });
+ });
+diff --git a/src/plugin/i18n/en.ts b/src/plugin/i18n/en.ts
+index fc0a1aa..33084ca 100644
+--- a/src/plugin/i18n/en.ts
++++ b/src/plugin/i18n/en.ts
+@@ -90,13 +90,10 @@ export const en: ZhCnStrings = {
+     indicatorColor: 'Indicator color',
+     indicatorColorDesc: 'Follow theme accent or pick a custom color',
+ 
+-    multiLineSelection: 'Multi-line selection',
+-    multiLineSelectionDesc: 'Disable to keep single-block drag only',
++    multiLineSelection: 'Drag selected text blocks',
++    multiLineSelectionDesc: 'On desktop, select text across multiple lines before dragging a handle in the selection',
+     mobileDragLongPressMs: 'Mobile drag arm duration',
+     mobileDragLongPressMsDesc: 'On mobile (drag mode on), hold this long before a press can start a drag (ms)',
+-    mouseRangeSelectLongPressMs: 'Multi-select long-press duration',
+-    mouseRangeSelectLongPressMsDesc:
+-        'Hold a handle (or a row in mobile drag mode) this long to enter multi-block selection (ms)',
+     autoScrollEdgeZonePx: 'Auto-scroll edge zone',
+     autoScrollEdgeZonePxDesc: 'Distance from viewport edge to trigger auto-scroll while dragging (px)',
+     autoScrollMaxSpeedPx: 'Auto-scroll max speed',
+diff --git a/src/plugin/i18n/ru.ts b/src/plugin/i18n/ru.ts
+index 39ab5bd..7c7b040 100644
+--- a/src/plugin/i18n/ru.ts
++++ b/src/plugin/i18n/ru.ts
+@@ -90,14 +90,12 @@ export const ru: ZhCnStrings = {
+     indicatorColor: 'Цвет индикатора',
+     indicatorColorDesc: 'Использовать цвет акцента темы или выбрать свой',
+ 
+-    multiLineSelection: 'Выбор нескольких блоков',
+-    multiLineSelectionDesc: 'Отключите, чтобы перетаскивать только один блок за раз',
++    multiLineSelection: 'Перетаскивание выделенных блоков',
++    multiLineSelectionDesc:
++        'На компьютере выделите текст на нескольких строках, затем перетащите маркер внутри выделения',
+     mobileDragLongPressMs: 'Длительность готовности к перетаскиванию (моб.)',
+     mobileDragLongPressMsDesc:
+         'На мобильном (режим перетаскивания включён) сколько удерживать перед началом перетаскивания (мс)',
+-    mouseRangeSelectLongPressMs: 'Длительность долгого нажатия для мультивыбора',
+-    mouseRangeSelectLongPressMsDesc:
+-        'Сколько удерживать маркер (или строку в мобильном режиме) перед входом в выбор нескольких блоков (мс)',
+     autoScrollEdgeZonePx: 'Зона автопрокрутки',
+     autoScrollEdgeZonePxDesc: 'Расстояние от края окна для запуска автопрокрутки при перетаскивании (пикс)',
+     autoScrollMaxSpeedPx: 'Макс. скорость автопрокрутки',
+diff --git a/src/plugin/i18n/zh-cn.ts b/src/plugin/i18n/zh-cn.ts
+index 3220280..3efceb9 100644
+--- a/src/plugin/i18n/zh-cn.ts
++++ b/src/plugin/i18n/zh-cn.ts
+@@ -95,12 +95,10 @@ export const zhCn = {
+     indicatorColorDesc: '跟随主题强调色或自定义颜色',
+ 
+     // Multi-line selection
+-    multiLineSelection: '多行选取',
+-    multiLineSelectionDesc: '关闭后仅保留单块拖拽，不进入多行选取流程',
++    multiLineSelection: '多行选区拖动',
++    multiLineSelectionDesc: '桌面端先选中多行文字，再拖动选区内的手柄即可整组移动',
+     mobileDragLongPressMs: '移动端拖拽就绪时长',
+     mobileDragLongPressMsDesc: '移动端（拖拽模式开启时）按住多久后可以开始拖拽（毫秒）',
+-    mouseRangeSelectLongPressMs: '多选长按时长',
+-    mouseRangeSelectLongPressMsDesc: '按住手柄（或移动端拖拽模式下的行）多久后进入多块选择（毫秒）',
+     autoScrollEdgeZonePx: '自动滚动触发距离',
+     autoScrollEdgeZonePxDesc: '拖拽时指针距离视口边缘多少像素开始自动滚动',
+     autoScrollMaxSpeedPx: '自动滚动最大速度',
+diff --git a/src/plugin/main.spec.ts b/src/plugin/main.spec.ts
+index 9ca1e63..27e6945 100644
+--- a/src/plugin/main.spec.ts
++++ b/src/plugin/main.spec.ts
+@@ -8,11 +8,14 @@ import DragNDropPlugin from './main';
+ vi.mock('obsidian', () => ({
+     Platform: { isMobile: false },
+     MarkdownView: class {},
++    MarkdownRenderChild: class {},
++    Modal: class {},
+     Plugin: class {
+         app: App;
+         loadData = vi.fn(async () => null);
+         saveData = vi.fn(async () => undefined);
+         registerEditorExtension = vi.fn();
++        registerMarkdownCodeBlockProcessor = vi.fn();
+         registerEvent = vi.fn();
+         addCommand = vi.fn((command) => command);
+         addSettingTab = vi.fn();
+diff --git a/src/plugin/main.ts b/src/plugin/main.ts
+index 379b5c2..9d80918 100644
+--- a/src/plugin/main.ts
++++ b/src/plugin/main.ts
+@@ -6,6 +6,7 @@ import { SettingsPresenter, settingsPresentation } from './settings-presentation
+ import type { DragNDropSettings } from './settings-types';
+ import { migrateSettings } from './settings-migrations';
+ import { registerMobileToolbarCommands } from './mobile-toolbar-commands';
++import { registerColumns } from './columns';
+ 
+ export default class DragNDropPlugin extends Plugin {
+     settings: DragNDropSettings;
+@@ -34,6 +35,7 @@ export default class DragNDropPlugin extends Plugin {
+         // 注册编辑器扩�?
+         this.editorExtensions[0] = dragHandleExtension(this);
+         this.registerEditorExtension(this.editorExtensions);
++        registerColumns(this);
+         this.appliedGutterPosition = this.settings.handleGutterPosition;
+         registerMobileToolbarCommands(this);
+         this.app.workspace.onLayoutReady(() => this.registerMobileDragModeActions());
+diff --git a/src/plugin/settings-migrations.spec.ts b/src/plugin/settings-migrations.spec.ts
+index da0b48e..d86fc3c 100644
+--- a/src/plugin/settings-migrations.spec.ts
++++ b/src/plugin/settings-migrations.spec.ts
+@@ -5,16 +5,16 @@ import { DEFAULT_BLOCK_MENU_ORDERS } from './block-menu-items';
+ 
+ describe('migrateSettings', () => {
+     it('returns full defaults for empty/absent data', () => {
+-        expect(migrateSettings(null)).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 13 });
+-        expect(migrateSettings(undefined)).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 13 });
+-        expect(migrateSettings({})).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 13 });
++        expect(migrateSettings(null)).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 14 });
++        expect(migrateSettings(undefined)).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 14 });
++        expect(migrateSettings({})).toEqual({ ...DEFAULT_SETTINGS, schemaVersion: 14 });
+     });
+ 
+     it('preserves user values and backfills new fields from defaults', () => {
+         const result = migrateSettings({ handleSize: 32, handleVisibility: 'always' });
+         expect(result.handleSize).toBe(32);
+         expect(result.handleVisibility).toBe('always');
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('migrates legacy alwaysShowHandles -> handleVisibility', () => {
+@@ -56,7 +56,7 @@ describe('migrateSettings', () => {
+ 
+         expect(result.autoScrollEdgeZonePx).toBe(DEFAULT_SETTINGS.autoScrollEdgeZonePx);
+         expect(result.autoScrollMaxSpeedPx).toBe(DEFAULT_SETTINGS.autoScrollMaxSpeedPx);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('preserves custom auto-scroll values during default migration', () => {
+@@ -93,40 +93,24 @@ describe('migrateSettings', () => {
+         expect(migrateSettings({ handleSize: 24 }).handleSize).toBe(24);
+     });
+ 
+-    it('migrates legacy desktop range-select long-press default through intermediate 500 to current', () => {
+-        const result = migrateSettings({
+-            schemaVersion: 2,
+-            mouseRangeSelectLongPressMs: 260,
+-        });
+-
+-        expect(result.mouseRangeSelectLongPressMs).toBe(DEFAULT_SETTINGS.mouseRangeSelectLongPressMs);
+-        expect(result.schemaVersion).toBe(13);
+-    });
+-
+-    it('preserves custom desktop range-select long-press values during default migration', () => {
+-        const result = migrateSettings({
+-            schemaVersion: 2,
+-            mouseRangeSelectLongPressMs: 420,
+-        });
+-
+-        expect(result.mouseRangeSelectLongPressMs).toBe(420);
+-        expect(result.schemaVersion).toBe(13);
+-    });
+-
+-    it('migrates previous 500ms multi-select default to the longer current default', () => {
+-        const result = migrateSettings({
+-            schemaVersion: 5,
+-            mouseRangeSelectLongPressMs: 500,
+-        });
+-        expect(result.mouseRangeSelectLongPressMs).toBe(DEFAULT_SETTINGS.mouseRangeSelectLongPressMs);
+-        expect(result.schemaVersion).toBe(13);
++    it.each([
++        { schemaVersion: 2, mouseRangeSelectLongPressMs: 260 },
++        { schemaVersion: 5, mouseRangeSelectLongPressMs: 500 },
++        { schemaVersion: 13, mouseRangeSelectLongPressMs: 420 },
++    ])('removes the retired hold-to-select delay from schema $schemaVersion', (saved) => {
++        const result = migrateSettings({ ...saved, enableMultiLineSelection: false, mobileDragLongPressMs: 380 });
++
++        expect(result).not.toHaveProperty('mouseRangeSelectLongPressMs');
++        expect(result.enableMultiLineSelection).toBe(false);
++        expect(result.mobileDragLongPressMs).toBe(380);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('does not re-run v0 migrations when already at current version', () => {
+         // legacy field present but version already current: left untouched, not migrated
+-        const result = migrateSettings({ schemaVersion: 13, alwaysShowHandles: true });
++        const result = migrateSettings({ schemaVersion: 14, alwaysShowHandles: true });
+         expect(result.handleVisibility).toBe(DEFAULT_SETTINGS.handleVisibility);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('migrates the previous handle offset default to zero', () => {
+@@ -139,14 +123,14 @@ describe('migrateSettings', () => {
+     it('migrates legacy settings without customBlockStyles to have default styles', () => {
+         const result = migrateSettings({ schemaVersion: 7, handleSize: 20 });
+         expect(result.customBlockStyles).toEqual(DEFAULT_SETTINGS.customBlockStyles);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('preserves existing customBlockStyles when already present', () => {
+         const custom = [{ id: 'my-style', label: 'My Style', icon: 'star', template: '::: ${content}' }];
+         const result = migrateSettings({ schemaVersion: 7, customBlockStyles: custom });
+         expect(result.customBlockStyles).toEqual(custom);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('starts with no custom styles', () => {
+@@ -158,7 +142,7 @@ describe('migrateSettings', () => {
+         const result = migrateSettings({ schemaVersion: 9, customBlockStyles: custom });
+         expect(result.blockMenuOrders.root).toEqual(DEFAULT_BLOCK_MENU_ORDERS.root);
+         expect(result.customBlockStyles).toEqual(custom);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it('preserves saved menu order and does not share mutable defaults across loads', () => {
+@@ -178,7 +162,7 @@ describe('migrateSettings', () => {
+             blockMenuOrder: ['delete', 'copy', 'separator', ...types, 'cut'],
+         });
+         expect(result.blockMenuOrders.root).toEqual(types);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ 
+     it.each([
+@@ -221,7 +205,7 @@ describe('migrateSettings', () => {
+             });
+             expect(result.customBlockStyles).toEqual([style, custom]);
+             expect(result.blockMenuOrders.custom).toEqual([style.id, custom.id]);
+-            expect(result.schemaVersion).toBe(13);
++            expect(result.schemaVersion).toBe(14);
+             expect(migrateSettings(result)).toEqual(result);
+         }
+     });
+@@ -283,6 +267,6 @@ describe('migrateSettings', () => {
+     it('drops removed cross-file drag setting', () => {
+         const result = migrateSettings({ schemaVersion: 3, enableCrossFileDrag: true });
+         expect('enableCrossFileDrag' in result).toBe(false);
+-        expect(result.schemaVersion).toBe(13);
++        expect(result.schemaVersion).toBe(14);
+     });
+ });
+diff --git a/src/plugin/settings-migrations.ts b/src/plugin/settings-migrations.ts
+index 775e2ef..19652ab 100644
+--- a/src/plugin/settings-migrations.ts
++++ b/src/plugin/settings-migrations.ts
+@@ -17,7 +17,7 @@ import { DEFAULT_BLOCK_MENU_ORDERS } from './block-menu-items';
+  */
+ 
+ const SCHEMA_VERSION_KEY = 'schemaVersion';
+-const CURRENT_SCHEMA_VERSION = 13;
++const CURRENT_SCHEMA_VERSION = 14;
+ 
+ type RawSettings = Record<string, unknown>;
+ 
+@@ -83,12 +83,11 @@ const MIGRATIONS: Array<(data: RawSettings) => RawSettings> = [
+         delete next.multiLineSelectionLongPressMs;
+         return next;
+     },
+-    // v5 -> v6: lengthen default multi-select hold so it is harder to enter by
+-    // accident after the mobile drag-arm threshold. Preserve custom values.
++    // v5 -> v6: replace the legacy 500 ms multi-select default. Preserve custom values.
+     (data) => {
+         const next = { ...data };
+         if (next.mouseRangeSelectLongPressMs === 500) {
+-            next.mouseRangeSelectLongPressMs = DEFAULT_SETTINGS.mouseRangeSelectLongPressMs;
++            next.mouseRangeSelectLongPressMs = 300;
+         }
+         return next;
+     },
+@@ -174,6 +173,12 @@ const MIGRATIONS: Array<(data: RawSettings) => RawSettings> = [
+         }
+         return next;
+     },
++    // v13 -> v14: remove the retired long-press selection delay.
++    (data) => {
++        const next = { ...data };
++        delete next.mouseRangeSelectLongPressMs;
++        return next;
++    },
+ ];
+ 
+ function isRecord(value: unknown): value is RawSettings {
+diff --git a/src/plugin/settings-types.ts b/src/plugin/settings-types.ts
+index e0dbc95..e2f2bf0 100644
+--- a/src/plugin/settings-types.ts
++++ b/src/plugin/settings-types.ts
+@@ -19,8 +19,6 @@ export interface DragNDropSettings {
+     enableMultiLineSelection: boolean;
+     // Mobile: hold this long before a press becomes ready_to_drag.
+     mobileDragLongPressMs: number;
+-    // Hold this long to enter multi-select (desktop + mobile).
+-    mouseRangeSelectLongPressMs: number;
+     autoScrollEdgeZonePx: number;
+     autoScrollMaxSpeedPx: number;
+     disableMobileDragModeAfterDrop: boolean;
+@@ -46,7 +44,6 @@ export const NUMERIC_SETTING_RANGES = {
+     handleSize: { min: MIN_HANDLE_SIZE_PX, max: MAX_HANDLE_SIZE_PX, step: 2 },
+     handleHorizontalOffsetPx: { min: -80, max: 80, step: 1 },
+     mobileDragLongPressMs: { min: 50, max: 800, step: 10 },
+-    mouseRangeSelectLongPressMs: { min: 50, max: 2000, step: 10 },
+     autoScrollEdgeZonePx: { min: 20, max: 200, step: 4 },
+     autoScrollMaxSpeedPx: { min: 4, max: 60, step: 2 },
+ } as const satisfies Record<string, { min: number; max: number; step: number }>;
+@@ -64,8 +61,6 @@ export const DEFAULT_SETTINGS: DragNDropSettings = {
+     indicatorColor: '#7a7a7a',
+     enableMultiLineSelection: true,
+     mobileDragLongPressMs: 200,
+-    // Slightly longer than drag-arm so multi-select is intentional, not accidental.
+-    mouseRangeSelectLongPressMs: 700,
+     autoScrollEdgeZonePx: 60,
+     autoScrollMaxSpeedPx: 12,
+     disableMobileDragModeAfterDrop: true,
+diff --git a/src/plugin/settings.ts b/src/plugin/settings.ts
+index 59b64d5..40ed562 100644
+--- a/src/plugin/settings.ts
++++ b/src/plugin/settings.ts
+@@ -498,12 +498,6 @@ export class DragNDropSettingTab extends PluginSettingTab {
+                         i.mobileDragLongPressMs,
+                         i.mobileDragLongPressMsDesc,
+                     ),
+-                    numeric(
+-                        'mouseRangeSelectLongPressMs',
+-                        NUMERIC_SETTING_RANGES.mouseRangeSelectLongPressMs,
+-                        i.mouseRangeSelectLongPressMs,
+-                        i.mouseRangeSelectLongPressMsDesc,
+-                    ),
+                     numeric(
+                         'autoScrollEdgeZonePx',
+                         NUMERIC_SETTING_RANGES.autoScrollEdgeZonePx,
+diff --git a/src/test-setup.ts b/src/test-setup.ts
+index 4aaa9dd..e7afc6f 100644
+--- a/src/test-setup.ts
++++ b/src/test-setup.ts
+@@ -1,6 +1,8 @@
+ import { vi } from 'vitest';
+ 
+ vi.mock('obsidian', () => ({
++    MarkdownRenderChild: class {},
++    Modal: class {},
+     Platform: {
+         isMobile: false,
+         isMobileApp: false,
+diff --git a/styles.css b/styles.css
+index eb26102..2c88a11 100644
+--- a/styles.css
++++ b/styles.css
+@@ -1,5 +1,297 @@
+ /* Dragger 插件样式 — adapter handle (md-dragger-*) + host paint (d-*) */
+ 
++.d-live-preview {
++    position: absolute;
++    z-index: 8;
++    overflow: hidden;
++    pointer-events: none;
++    user-select: none;
++    background-color: var(--background-primary);
++}
++
++.d-live-preview > .d-live-preview-flow {
++    position: absolute;
++    box-sizing: border-box;
++    max-width: none;
++    min-width: 0;
++    min-height: 0;
++    margin: 0;
++    padding-block: 0;
++}
++
++.d-live-preview .d-live-preview-highlight {
++    position: relative;
++    z-index: 1;
++    background-color: var(--background-primary);
++}
++
++.d-live-preview .d-live-preview-lifted {
++    z-index: 2;
++    translate: 0 var(--d-group-drag-y, 0px);
++}
++
++.d-live-preview-markdown {
++    display: flow-root;
++    white-space: normal;
++}
++
++.d-live-preview-markdown > :first-child {
++    margin-block-start: 0;
++}
++
++.d-live-preview-markdown > :last-child {
++    margin-block-end: 0;
++}
++
++.d-columns-frame {
++    container: dragger-columns / inline-size;
++    min-inline-size: 0;
++}
++
++.d-columns-grid {
++    display: grid;
++    align-items: stretch;
++    grid-template-columns: var(--d-columns-tracks);
++    margin-block: 0.45em;
++}
++
++.d-columns-pane {
++    --d-columns-list-indent: 3ch;
++    position: relative;
++    min-inline-size: 0;
++    overflow-wrap: anywhere;
++}
++
++.d-columns-markdown,
++.d-columns-inline-editor {
++    padding-inline: 0.3em;
++}
++
++.d-columns-markdown {
++    min-block-size: 1.8em;
++    overflow-x: auto;
++}
++
++@supports (width: round(down, 3ch, 1px)) {
++    .d-columns-pane {
++        /* Obsidian measures the indent of wrapped list items in whole pixels. */
++        --d-columns-list-indent: round(down, 3ch, 1px);
++    }
++}
++
++.d-columns-markdown.markdown-rendered :is(ul, ol) > li {
++    margin-inline-start: var(--d-columns-list-indent);
++}
++
++.d-columns-markdown.markdown-rendered li:has(> :is(ul, ol):last-child) {
++    padding-block-end: 0;
++}
++
++.d-columns-markdown.markdown-rendered li > :is(ul, ol):last-child {
++    padding-block-start: var(--list-spacing);
++}
++
++.d-columns-markdown > :first-child {
++    margin-block-start: 0;
++}
++
++.d-columns-markdown > :last-child {
++    margin-block-end: 0;
++}
++
++.d-columns-markdown > :is(h1, h2, h3, h4, h5, h6):has(+ :is(ul, ol)) {
++    margin-block-end: 0;
++}
++
++.d-columns-markdown > :is(h1, h2, h3, h4, h5, h6) + :is(ul, ol) {
++    margin-block-start: var(--p-spacing);
++}
++
++.d-columns-actions {
++    display: none;
++}
++
++.markdown-source-view.is-live-preview .d-columns-actions {
++    position: absolute;
++    z-index: 2;
++    inset-block-start: 0;
++    inset-inline-end: 4px;
++    display: flex;
++    align-items: center;
++    gap: 3px;
++    padding: 2px 3px;
++    border-radius: var(--radius-s);
++    background: var(--background-primary);
++    box-shadow: 0 0 0 1px var(--background-modifier-border);
++    opacity: 0;
++    pointer-events: none;
++}
++
++.markdown-source-view.is-live-preview .d-columns-pane:is(:hover, :focus-within) > .d-columns-actions {
++    opacity: 1;
++    pointer-events: auto;
++}
++
++.markdown-source-view.is-live-preview .d-columns-actions .d-columns-grip {
++    opacity: 1;
++}
++
++.d-columns-actions button.d-columns-edit {
++    padding: 0;
++    width: 22px;
++    height: 22px;
++    color: var(--text-muted);
++    background: transparent;
++    box-shadow: none;
++}
++
++.d-columns-edit svg {
++    width: 14px;
++    height: 14px;
++}
++
++.d-columns-separator {
++    display: grid;
++    justify-content: center;
++    visibility: hidden;
++}
++
++.markdown-source-view.is-live-preview .d-columns-separator {
++    visibility: visible;
++    cursor: col-resize;
++    touch-action: none;
++}
++
++.d-columns-separator::before {
++    content: '';
++    width: 1px;
++    background: var(--background-modifier-border);
++}
++
++.d-columns-separator:is(:hover, :focus-visible)::before,
++.d-columns-grid.is-resizing > .d-columns-separator::before {
++    background: var(--interactive-accent);
++}
++
++.d-columns-drop-line {
++    position: absolute;
++    z-index: 9;
++    pointer-events: none;
++    width: 3px;
++    border-radius: var(--radius-s);
++    background: var(--d-drop-indicator-color, var(--interactive-accent));
++    transform: translateX(-50%);
++}
++
++.d-columns-drop-line.is-invalid {
++    background: var(--text-faint);
++}
++
++.d-live-preview .d-columns-pane.is-drop-target {
++    border-radius: var(--radius-s);
++    box-shadow: inset 0 0 0 2px var(--d-drop-indicator-color, var(--interactive-accent));
++}
++
++.d-live-preview .d-columns-actions {
++    display: none;
++}
++
++.markdown-source-view.is-live-preview .d-columns-pane.has-column-editor {
++    cursor: text;
++}
++
++.d-columns-pane.is-editing > :is(.d-columns-markdown, .d-columns-actions) {
++    display: none;
++}
++
++.d-columns-inline-editor {
++    min-width: 0;
++}
++
++.d-columns-inline-editor > .markdown-source-view {
++    position: relative;
++    inset: auto;
++    height: auto;
++}
++
++.d-columns-inline-editor > .markdown-source-view > .cm-editor {
++    height: auto;
++}
++
++.d-columns-inline-editor > .markdown-source-view > .cm-editor > .cm-scroller {
++    overflow: visible;
++    padding: 0;
++}
++
++.d-columns-inline-editor > .markdown-source-view > .cm-editor > .cm-scroller > .cm-sizer {
++    width: 100%;
++    max-width: none;
++    min-height: 0 !important;
++    margin: 0;
++    padding: 0;
++}
++
++.d-columns-inline-editor .cm-sizer > .cm-contentContainer > .cm-content {
++    min-height: 0;
++    padding: 0;
++}
++
++.d-columns-inline-editor .markdown-source-view {
++    --list-indent: var(--d-columns-list-indent);
++}
++
++.d-columns-inline-editor .cm-line.HyperMD-list-line :is(.cm-formatting-list-ol, .cm-formatting-list-ul) {
++    display: inline-block;
++    box-sizing: border-box;
++    inline-size: var(--d-columns-list-indent);
++    padding-inline-start: 0;
++    text-align: end;
++    text-indent: 0;
++    white-space: pre;
++}
++
++.d-columns-inline-editor .cm-hmd-list-indent .cm-indent-spacing {
++    display: inline-block;
++    inline-size: var(--d-columns-list-indent);
++}
++
++.d-columns-inline-editor .cm-editor:not(.d-columns-show-markup)
++    :is(.cm-formatting-header, .cm-formatting-strong, .cm-formatting-em, .cm-formatting-strikethrough,
++        .cm-formatting-highlight, .cm-formatting-code) {
++    font-size: 0 !important;
++    letter-spacing: 0;
++}
++
++.d-columns-inline-editor .is-live-preview .cm-content > .cm-line.d-columns-block-gap {
++    line-height: calc(var(--p-spacing) / var(--d-columns-gap-rows));
++}
++
++.d-columns-inline-editor .is-live-preview .cm-content > .cm-line.HyperMD-header + .cm-line.HyperMD-list-line {
++    padding-block-start: calc(var(--p-spacing) + var(--list-spacing));
++}
++
++.d-columns-draft-textarea {
++    display: block;
++    box-sizing: border-box;
++    width: 100%;
++    min-height: 3em;
++    padding: 0.35em 0.55em;
++    font: inherit;
++    line-height: inherit;
++    field-sizing: content;
++    resize: none;
++}
++
++@container dragger-columns (max-width: 399px) {
++    .d-columns-grid {
++        grid-template-columns: minmax(0, 1fr);
++        row-gap: 0.7em;
++    }
++    .d-columns-separator {
++        display: none;
++    }
++}
++
+ .md-dragger-handle {
+     position: relative;
+     width: var(--d-handle-size, 20px);
+@@ -84,8 +376,8 @@
+     pointer-events: auto;
+ }
+ 
+-.markdown-source-view.mod-cm6 .cm-editor.d-root-editor .cm-gutters-before .md-dragger-gutter {
+-    --d-handle-edge-shift: calc(-100% - var(--d-collapse-indicator-offset, 0px));
++.markdown-source-view.mod-cm6 .cm-editor.d-root-editor .cm-gutters-before .md-dragger-gutter .md-dragger-handle {
++    --d-handle-edge-shift: calc(-100% - var(--d-heading-fold-offset, var(--d-collapse-indicator-offset, 0px)));
+ }
+ 
+ .markdown-source-view.mod-cm6 .cm-editor.d-root-editor .cm-gutters-after .md-dragger-gutter {
+@@ -117,36 +409,13 @@
+     cursor: grabbing;
+ }
+ 
+-/* Multi-select: selected block handles become checkboxes. */
+-.md-dragger-handle.is-selected,
+-.md-dragger-handle.is-selected:hover {
+-    opacity: 1;
++/* Keep the configured grip in the selection, with one handle shown at rest. */
++.md-dragger-handle.is-selected {
+     color: var(--interactive-accent);
+-    filter: none;
+ }
+ 
+-.md-dragger-handle.is-selected .d-handle-core {
+-    mask: none;
+-    position: relative;
+-    width: 14px;
+-    height: 14px;
+-    border-radius: 4px;
+-    background: var(--interactive-accent);
+-    box-shadow:
+-        0 0 0 1px color-mix(in srgb, var(--interactive-accent) 72%, var(--background-primary)),
+-        0 2px 8px color-mix(in srgb, var(--interactive-accent) 28%, transparent);
+-}
+-
+-.md-dragger-handle.is-selected .d-handle-core::before {
+-    content: '';
+-    position: absolute;
+-    left: 4px;
+-    top: 2px;
+-    width: 4px;
+-    height: 7px;
+-    border: solid var(--text-on-accent);
+-    border-width: 0 2px 2px 0;
+-    transform: rotate(45deg);
++.md-dragger-handle.is-group-handle {
++    opacity: 1;
+ }
+ 
+ .d-handle-core {
+@@ -220,7 +489,7 @@
+     overflow: visible;
+ }
+ 
+-/* 统一拖拽视觉样式变量（源块高亮；attribute 在 body 上） */
++/* Drag highlight colors are shared by the editor and the preview. */
+ body,
+ body[data-d-drag-source-style="subtle"] {
+     --d-drag-source-bg: color-mix(in srgb, var(--interactive-accent) 10%, transparent);
+@@ -237,12 +506,7 @@ body[data-d-drag-source-style="filled"] {
+     --d-drag-source-border: color-mix(in srgb, var(--interactive-accent) 60%, transparent);
+ }
+ 
+-/* 选区高亮：CM6 行装饰，与手柄同一渲染管线，随文本流滚动零延迟。
+-   背景与左右边缘线直接画在行上，无绝对定位 overlay。每行通过行内
+-   --d-source-level（adapter sourceListLevel，源自引擎 parseLine 的嵌套层级）与 view 级
+-   --d-list-indent-step（Obsidian 渲染缩进步长）相乘得到左缘位置：
+-   嵌套越深，蒙版左缘越靠右。左缘竖线是定位在 --d-source-left 的 2px
+-   渐变（box-shadow inset 的可见区域是 [0, offset) 整块，不能用）。 */
++/* The mobile highlight follows each item's indentation. */
+ .cm-line.md-dragger-drag-source {
+     --d-source-left: calc(var(--d-source-level, 0) * var(--d-list-indent-step, 0px));
+     background:
+@@ -258,6 +522,46 @@ body[data-d-drag-source-highlight="off"] .cm-line.md-dragger-drag-source {
+     box-shadow: none;
+ }
+ 
++/* Round the ends of each contiguous selection, including in the preview. */
++.d-realtime-drag .cm-content > .cm-line.md-dragger-drag-source,
++.d-realtime-drag .d-live-preview .d-live-preview-highlight {
++    background-image: linear-gradient(var(--d-drag-source-bg), var(--d-drag-source-bg));
++    background-size: 100% 100%;
++    background-position: left top;
++    background-repeat: no-repeat;
++    border-radius: 6px 0 0 6px;
++    box-shadow: inset 2px 0 0 var(--d-drag-source-border);
++}
++
++.d-realtime-drag .cm-content > .md-dragger-drag-source + .md-dragger-drag-source,
++.d-realtime-drag .d-live-preview .d-live-preview-highlight + .d-live-preview-highlight {
++    border-top-left-radius: 0;
++}
++
++.d-realtime-drag .cm-content > .md-dragger-drag-source:has(+ .md-dragger-drag-source),
++.d-realtime-drag .d-live-preview .d-live-preview-highlight:has(+ .d-live-preview-highlight) {
++    border-bottom-left-radius: 0;
++}
++
++body[data-d-drag-source-highlight="off"] .d-realtime-drag .cm-content > .cm-line.md-dragger-drag-source,
++body[data-d-drag-source-highlight="off"] .d-realtime-drag .d-live-preview .d-live-preview-highlight {
++    background-image: none;
++    box-shadow: none;
++}
++
++/* Keep the block fill as the only highlight while the pointer moves between
++   source rows and the drag preview. */
++.cm-editor.d-realtime-drag .cm-scroller:has(.cm-content > .md-dragger-drag-source) > .cm-selectionLayer,
++body.d-dragging .cm-editor.d-realtime-drag .cm-scroller > .cm-selectionLayer {
++    visibility: hidden;
++}
++
++.cm-editor.d-realtime-drag :is(.md-dragger-drag-source, .d-live-preview-highlight)::selection,
++.cm-editor.d-realtime-drag :is(.md-dragger-drag-source, .d-live-preview-highlight) *::selection,
++body.d-dragging .cm-editor.d-realtime-drag :is(.cm-content, .cm-content *)::selection {
++    background-color: transparent;
++}
++
+ /* 常态显示拖拽手柄 */
+ body.d-handles-always .md-dragger-handle {
+     opacity: 0.6;

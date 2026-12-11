@@ -28,9 +28,15 @@ export default class SlashInsertPlugin extends Plugin implements MenuHost {
 
     try {
       switch (choice.kind) {
-        case "table":
-          if (insert(tableMarkdown(choice.columns, choice.rows), true)) this.record(choice);
+        case "table": {
+          const { plugins } = this.app as typeof this.app & {
+            plugins?: { getPlugin?: (id: string) => Plugin | null };
+          };
+          const dreamTable = plugins?.getPlugin?.("dream-table-personal") ?? plugins?.getPlugin?.("dream-table");
+          const format = dreamTable ? "dreamtable" : "markdown";
+          if (insert(tableMarkdown(choice.columns, choice.rows, format), true)) this.record(choice);
           return;
+        }
         case "code":
           if (insert(codeMarkdown(choice.language), true)) this.record(choice);
           return;

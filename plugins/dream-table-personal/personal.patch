@@ -1,0 +1,4336 @@
+diff --git a/manifest.json b/manifest.json
+index dd1e438..5327256 100644
+--- a/manifest.json
++++ b/manifest.json
+@@ -1,9 +1,10 @@
+ {
+-	"id": "dream-table",
+-	"name": "Dream Table",
+-	"version": "1.0.3",
++	"id": "dream-table-personal",
++	"name": "Dream Table（个人版）",
++	"version": "1.1.2",
+ 	"minAppVersion": "1.5.7",
+-	"description": "Complex tables with merged cells, background and text colors, and alignment.",
+-	"author": "desdrianton",
++	"description": "在笔记中创建复杂表格，支持合并单元格、设置背景色和文字颜色，以及调整对齐方式。",
++	"author": "hhhynnn",
++	"authorUrl": "https://github.com/hhhynnn",
+ 	"isDesktopOnly": false
+ }
+diff --git a/src/codeblock.ts b/src/codeblock.ts
+index 8f1c7fd..cd6a332 100644
+--- a/src/codeblock.ts
++++ b/src/codeblock.ts
+@@ -10,14 +10,14 @@ export const CODE_BLOCK_LANGUAGE = "dreamtable";
+  */
+ export function parseCodeBlock(source: string, parseYaml: (text: string) => unknown): ModelResult {
+ 	if (source.trim() === "") {
+-		return { ok: false, errors: ["The table is empty. Add a `rows:` list to get started."] };
++		return { ok: false, errors: ["表格为空。请添加 `rows:` 列表。"] };
+ 	}
+ 	let raw: unknown;
+ 	try {
+ 		raw = parseYaml(source);
+ 	} catch (error) {
+ 		const message = error instanceof Error ? error.message : String(error);
+-		return { ok: false, errors: [`Invalid YAML: ${message}`] };
++		return { ok: false, errors: [`YAML 格式无效。${message}`] };
+ 	}
+ 	return TableModel.parse(raw);
+ }
+diff --git a/src/editor/TableEditor.ts b/src/editor/TableEditor.ts
+index 968e76f..37f2ec4 100644
+--- a/src/editor/TableEditor.ts
++++ b/src/editor/TableEditor.ts
+@@ -1,11 +1,12 @@
+ import { normalizeRange } from "../model/address";
+ import { rangeContainsCell, rangesEqual } from "../model/range";
+ import type { TableModel } from "../model/TableModel";
+-import type { CellRef, Range } from "../model/types";
++import type { CellRef, ColumnWidth, Range } from "../model/types";
+ import { appendToCell, imageFilesFrom } from "../images";
+ import { setTaskChecked } from "../render/cellMarkdown";
+ import { applyColumnWidths, renderTable, type RenderMarkdown } from "../render/renderTable";
+ import { clearContent, isActionEnabled, runTableAction, TABLE_ACTIONS } from "./actions";
++import { caretInMarkdown } from "./caret";
+ import { copyCells, fillCells, pasteCells, readCells, writeCells } from "./clipboard";
+ import { UndoHistory, type HistoryEntry } from "./history";
+ import {
+@@ -16,7 +17,7 @@ import {
+ 	type TextEdit,
+ 	type TextState,
+ } from "./markdownShortcuts";
+-import { hitColumnEdge, measureColumnWidths, resizedWidths, startingWidths } from "./resize";
++import { fitColumnWidths, hitColumnEdge, measureColumnWidths, resizedWidths, startingWidths } from "./resize";
+ 
+ export interface Selection {
+ 	anchor: CellRef;
+@@ -32,6 +33,8 @@ export interface EditorState {
+ 	focused?: boolean;
+ 	/** How far the table's own box was scrolled (wide tables, frozen rows). */
+ 	scroll?: { top: number; left: number };
++	/** Display widths captured from an automatically sized table before editing. */
++	lockedColumnWidths?: readonly number[];
+ 	/** A cell edit in progress: its unsaved text and the textarea's selection. */
+ 	editing?: { cell: CellRef; text: string; start: number; end: number };
+ }
+@@ -40,6 +43,7 @@ export interface TableEditorOptions {
+ 	renderMarkdown: RenderMarkdown;
+ 	/** Persists a changed model. Resolve false to roll the change back. */
+ 	onChange: (model: TableModel, state: EditorState) => Promise<boolean>;
++	onSelectionChange?: () => void;
+ 	/** `ranges` are the selected ranges, the active one first (see `getSelectedRanges`). */
+ 	onContextMenu?: (evt: MouseEvent, ranges: Range[]) => void;
+ 	onError?: (error: unknown) => void;
+@@ -109,19 +113,21 @@ export function stepFrom(model: TableModel, from: CellRef, dRow: number, dCol: n
+ }
+ 
+ /**
+- * Interactive table with a single mode: the selected cell is always open
+- * for editing, and arrow keys at the edge of its text move to the next
+- * cell. Dragging, Shift+click and Ctrl/Cmd+click select several cells, keyboard navigation, and context-menu actions.
++ * Interactive table with in-cell editing and cell selection. Arrow keys at
++ * the edge of an edit move to the next cell. Dragging, Shift+click and
++ * Ctrl/Cmd+click select several cells.
+  * Every change produces a new model passed to `onChange`.
+  */
+ export class TableEditor {
+ 	readonly root: HTMLElement;
+ 	private model: TableModel;
+ 	private selection: Selection | null = null;
+-	private editing: { cell: CellRef; input: HTMLTextAreaElement } | null = null;
++	private editing: { cell: CellRef; input: HTMLTextAreaElement; rendered: DocumentFragment } | null = null;
+ 	private dragging = false;
++	private textDrag: CellRef | null = null;
++	private dragEdit: { cell: CellRef; text: string } | null = null;
+ 	/** The cell a plain click went down on; releasing it there opens the cell. */
+-	private clickedCell: { cell: CellRef; committed: Promise<void> } | null = null;
++	private clickedCell: { cell: CellRef; committed: Promise<void>; caret: number | undefined } | null = null;
+ 	/** An edit to reopen once the table is first rendered (see EditorState.editing). */
+ 	private restoreEdit: EditorState["editing"] | null;
+ 	/** The next cell opened by `takeFocus` puts the caret at its start (moving right into it). */
+@@ -131,6 +137,7 @@ export class TableEditor {
+ 	private hasFocus = false;
+ 	private focusAfterRender: boolean;
+ 	private scrollAfterRender: { top: number; left: number } | null;
++	private lockedColumnWidths: readonly number[] | undefined;
+ 	private readonly history: UndoHistory;
+ 	private readonly doc: Document;
+ 
+@@ -148,6 +155,10 @@ export class TableEditor {
+ 		this.focusAfterRender = options.initialState?.focused === true;
+ 		this.scrollAfterRender = options.initialState?.scroll ?? null;
+ 		this.restoreEdit = options.initialState?.editing ?? null;
++		const widths = options.initialState?.lockedColumnWidths;
++		if (widths?.length === model.colCount && !model.hasColumnWidths) {
++			this.lockedColumnWidths = widths;
++		}
+ 		const initial = options.initialState?.selection;
+ 		if (initial && this.inBounds(initial.anchor) && this.inBounds(initial.focus)) {
+ 			this.selection = this.clampSelection(copySelection(initial));
+@@ -165,6 +176,9 @@ export class TableEditor {
+ 		this.root.addEventListener("focusin", this.onFocusIn);
+ 		this.root.addEventListener("focusout", this.onFocusOut);
+ 		this.root.addEventListener("dragover", this.onDragOver);
++		this.root.addEventListener("dragstart", (evt) => {
++			if (this.textDrag || this.dragging) evt.preventDefault();
++		});
+ 		this.root.addEventListener("drop", this.onDrop);
+ 		this.doc.addEventListener("mouseup", this.onMouseUp);
+ 		// On the document, because with no cell open the browser may send
+@@ -174,7 +188,8 @@ export class TableEditor {
+ 		this.doc.addEventListener("paste", this.onPaste, true);
+ 		// Capture phase, so a click is seen even if the note editor stops it.
+ 		this.doc.addEventListener("mousedown", this.onDocumentMouseDown, true);
+-		this.doc.addEventListener("mousemove", this.onDocumentMouseMove);
++		this.doc.addEventListener("mousemove", this.onDocumentMouseMove, true);
++		this.doc.defaultView?.addEventListener("blur", this.onWindowBlur);
+ 		// Removing a focused element (on re-render) may not fire focusout, so
+ 		// also notice focus landing anywhere else in the document.
+ 		this.doc.addEventListener("focusin", this.onDocumentFocusIn);
+@@ -193,7 +208,8 @@ export class TableEditor {
+ 		this.doc.removeEventListener("cut", this.onCut, true);
+ 		this.doc.removeEventListener("paste", this.onPaste, true);
+ 		this.doc.removeEventListener("mousedown", this.onDocumentMouseDown, true);
+-		this.doc.removeEventListener("mousemove", this.onDocumentMouseMove);
++		this.doc.removeEventListener("mousemove", this.onDocumentMouseMove, true);
++		this.doc.defaultView?.removeEventListener("blur", this.onWindowBlur);
+ 		this.doc.removeEventListener("focusin", this.onDocumentFocusIn);
+ 		this.root.remove();
+ 	}
+@@ -202,11 +218,35 @@ export class TableEditor {
+ 		return this.model;
+ 	}
+ 
++	get displayedColumnWidths(): readonly ColumnWidth[] {
++		return this.lockedColumnWidths ?? this.model.columnWidths;
++	}
++
++	/** Measures the rendered Markdown, even when a textarea covers one cell. */
++	measureFitColumnWidths(table: HTMLTableElement): number[] {
++		const editing = this.editing;
++		if (!editing) return fitColumnWidths(table, this.displayedColumnWidths);
++
++		const { input, rendered } = editing;
++		const preview = Array.from(rendered.cloneNode(true).childNodes);
++		const position = input.style.position;
++		try {
++			// Keep the focused textarea in the document but out of the table layout.
++			input.style.position = "absolute";
++			input.after(...preview);
++			return fitColumnWidths(table, this.displayedColumnWidths);
++		} finally {
++			for (const node of preview) node.remove();
++			input.style.position = position;
++		}
++	}
++
+ 	get state(): EditorState {
+ 		const selection = this.selection && copySelection(this.selection);
+ 		const state: EditorState = { selection, focused: this.root.contains(this.doc.activeElement) };
+ 		const scroll = this.scrollPosition();
+ 		if (scroll) state.scroll = scroll;
++		if (this.lockedColumnWidths) state.lockedColumnWidths = this.lockedColumnWidths;
+ 		if (this.editing) {
+ 			const { cell, input } = this.editing;
+ 			state.editing = { cell, text: input.value, start: input.selectionStart, end: input.selectionEnd };
+@@ -233,6 +273,10 @@ export class TableEditor {
+ 		return this.editing !== null;
+ 	}
+ 
++	get isDragging(): boolean {
++		return this.dragging || this.textDrag !== null || this.resizing !== null;
++	}
++
+ 	/** Selected range, grown so it never cuts through a merge. */
+ 	getSelectedRange(): Range | null {
+ 		if (!this.selection) return null;
+@@ -257,7 +301,17 @@ export class TableEditor {
+ 		const scroll = this.scrollPosition() ?? this.scrollAfterRender;
+ 		this.scrollAfterRender = null;
+ 		this.root.replaceChildren();
+-		await renderTable(this.model, this.root, this.options.renderMarkdown, () => void this.toggleCollapsed());
++		const rendered = renderTable(
++			this.model,
++			this.root,
++			this.options.renderMarkdown,
++			() => void this.toggleCollapsed(),
++			this.displayedColumnWidths,
++		);
++		// The cells already exist while their Markdown is being rendered. Keep
++		// selection tools present during that work, including after a save.
++		if (this.options.onSelectionChange) this.paintSelection();
++		await rendered;
+ 		if (token !== this.renderToken) return;
+ 		const wrapper = this.wrapper;
+ 		if (scroll && wrapper) {
+@@ -267,7 +321,11 @@ export class TableEditor {
+ 		this.paintSelection();
+ 		const restore = this.restoreEdit;
+ 		this.restoreEdit = null;
+-		if (restore && this.inBounds(restore.cell)) {
++		if (this.editing) {
++			// A click during Markdown rendering can already have opened a new
++			// edit. Restoring the old focus would blur its textarea.
++			this.focusAfterRender = false;
++		} else if (restore && this.inBounds(restore.cell)) {
+ 			this.focusAfterRender = false;
+ 			this.startEdit(restore.cell, restore.text, [restore.start, restore.end]);
+ 		} else if (reopen) {
+@@ -410,14 +468,20 @@ export class TableEditor {
+ 		const td = this.cellElement(target);
+ 		if (!td) return;
+ 
+-		td.empty();
++		this.lockColumnWidths();
++		const style = this.doc.defaultView?.getComputedStyle(td);
++		const padding = (parseFloat(style?.paddingTop ?? "") || 0) + (parseFloat(style?.paddingBottom ?? "") || 0);
++		const renderedHeight = td.clientHeight - padding;
++		const rendered = this.doc.createDocumentFragment();
++		rendered.append(...Array.from(td.childNodes));
+ 		const input = td.createEl("textarea", { cls: "dream-table-input" });
+-		input.value = initialText ?? this.model.getCell(target.row, target.col);
++		const originalText = this.model.getCell(target.row, target.col);
++		input.value = initialText ?? originalText;
+ 		// Sized to its content, wrapped lines included, so it never scrolls.
+ 		input.rows = 1;
+ 		const fit = () => {
+ 			// Dropped first so scrollHeight measures the text, not the height set last time.
+-			input.style.removeProperty("height");
++			input.style.height = "0px";
+ 			input.style.height = `${input.scrollHeight}px`;
+ 		};
+ 		input.addEventListener("keydown", this.onInputKeyDown);
+@@ -426,11 +490,13 @@ export class TableEditor {
+ 		input.addEventListener("blur", () => void this.commitEdit(0, 0, true, false));
+ 
+ 		td.classList.add("is-editing");
+-		fit();
+-		this.editing = { cell: target, input };
++		if (renderedHeight > 0 && input.value === originalText) input.style.height = renderedHeight + "px";
++		else fit();
++		this.editing = { cell: target, input, rendered };
+ 		input.focus();
+ 		const end = input.value.length;
+ 		input.setSelectionRange(...(caret ?? [end, end]));
++		this.options.onSelectionChange?.();
+ 	}
+ 
+ 	/**
+@@ -442,6 +508,7 @@ export class TableEditor {
+ 	async commitEdit(dRow = 0, dCol = 0, stay = true, reopen = stay): Promise<void> {
+ 		const editing = this.editing;
+ 		if (!editing) return;
++		this.textDrag = null;
+ 		this.editing = null;
+ 		const { cell, input } = editing;
+ 		const value = input.value;
+@@ -527,19 +594,24 @@ export class TableEditor {
+ 		this.focusRoot();
+ 	}
+ 
++	/** Applies a toolbar action and restores the current cell draft after rendering. */
++	applyToolbarChange(mutate: (model: TableModel) => void): Promise<boolean> {
++		return this.applyChange(mutate, true, "preserve");
++	}
++
+ 	/**
+ 	 * Runs a mutation on a copy of the model. The returned range (if any)
+ 	 * becomes the new selection; an array of ranges selects all of them, the
+ 	 * first being the active one. Rolls back if the mutation throws or
+ 	 * `onChange` reports that saving failed; a saved change can be undone.
+ 	 * `keepFocus` false lets the re-rendered table leave focus where the
+-	 * user put it; `reopen` opens the selected cell for editing once it is
+-	 * re-rendered.
++	 * user put it. `reopen` can open the selected cell after rendering or
++	 * preserve an edit already in progress.
+ 	 */
+ 	async applyChange(
+ 		mutate: (model: TableModel) => Range | Range[] | void,
+ 		keepFocus = true,
+-		reopen = false,
++		reopen: boolean | "preserve" = false,
+ 	): Promise<boolean> {
+ 		const previous: HistoryEntry = { model: this.model, selection: this.selection };
+ 		const next = previous.model.clone();
+@@ -572,29 +644,39 @@ export class TableEditor {
+ 		next: TableModel,
+ 		select: () => Selection | null,
+ 		keepFocus: boolean,
+-		reopen: boolean,
++		reopen: boolean | "preserve",
+ 	): Promise<boolean> {
+ 		const previous = this.model;
+ 		const previousSelection = this.selection;
++		const previousWidths = previous.columnWidths;
++		const sameWidths = next.colCount === previous.colCount &&
++			next.columnWidths.every((width, col) => width === previousWidths[col]);
++		if (sameWidths) this.lockColumnWidths();
++		const previousLockedWidths = this.lockedColumnWidths;
++		if (!sameWidths) this.lockedColumnWidths = undefined;
+ 		this.model = next;
+ 		this.selection = this.clampSelection(select());
+ 
+ 		// Changes come from interacting with this table, so it should usually keep focus.
+ 		const state: EditorState = { ...this.state, focused: keepFocus };
++		const draft = reopen === "preserve" ? state.editing : undefined;
++		if (draft) this.restoreEdit = draft;
+ 		// Saving may re-create the table before this one has reopened the
+ 		// cell, so tell the new table which cell to open.
+ 		const focus = this.selection?.focus;
+-		if (reopen && focus && this.isSingleSelection()) {
++		if (reopen === true && focus && this.isSingleSelection()) {
+ 			const text = next.getCell(focus.row, focus.col);
+ 			const caret = this.caretAtStart ? 0 : text.length;
+ 			state.editing = { cell: { ...focus }, text, start: caret, end: caret };
+ 		}
+ 		const saved = this.options.onChange(next, state);
+-		await this.render(reopen);
++		await this.render(reopen === true);
+ 		if (await saved) return true;
+ 
++		if (draft) this.restoreEdit = this.state.editing ?? null;
+ 		this.model = previous;
+ 		this.selection = previousSelection;
++		this.lockedColumnWidths = previousLockedWidths;
+ 		await this.render();
+ 		return false;
+ 	}
+@@ -651,6 +733,7 @@ export class TableEditor {
+ 
+ 	private readonly onMouseDown = (evt: MouseEvent) => {
+ 		if (this.editingTarget(evt)) {
++			if (evt.button === 0) this.textDrag = this.editing?.cell ?? null;
+ 			evt.stopPropagation();
+ 			return;
+ 		}
+@@ -670,6 +753,8 @@ export class TableEditor {
+ 		}
+ 		const cell = this.cellFromEvent(evt);
+ 		if (!cell) return;
++		const td = this.cellElement(cell);
++		const caret = td ? caretInMarkdown(td, this.model.getCell(cell.row, cell.col), evt.clientX, evt.clientY) : undefined;
+ 		// Keep the browser from starting a text selection or moving the editor cursor.
+ 		evt.preventDefault();
+ 		evt.stopPropagation();
+@@ -677,14 +762,14 @@ export class TableEditor {
+ 		// reopening here would leave it open while the drag selects more cells.
+ 		const committed = this.editing ? this.commitEdit(0, 0, true, false) : Promise.resolve();
+ 		this.clickedCell = null;
++		this.dragging = true;
+ 		// Dragging after Ctrl/Cmd+click grows the new range, unless the click deselected the cell.
+ 		if ((evt.ctrlKey || evt.metaKey) && !evt.shiftKey) this.dragging = this.toggleCell(cell);
+ 		else {
+ 			this.select(cell, evt.shiftKey);
+-			this.dragging = true;
+ 			// Links and checkboxes inside the cell keep working instead.
+ 			const target = evt.target as Element;
+-			if (!evt.shiftKey && !target.closest("a, input")) this.clickedCell = { cell, committed };
++			if (!evt.shiftKey && !target.closest("a, input")) this.clickedCell = { cell, committed, caret };
+ 		}
+ 		this.focusRoot();
+ 	};
+@@ -699,17 +784,65 @@ export class TableEditor {
+ 	};
+ 
+ 	private readonly onMouseOver = (evt: MouseEvent) => {
+-		if (!this.dragging) return;
+-		const cell = this.cellFromEvent(evt);
++		this.extendDrag(this.cellFromEvent(evt));
++	};
++
++	private extendDrag(cell: CellRef | null): void {
+ 		if (!cell) return;
++		const origin = this.textDrag;
++		if (origin && !sameAnchor(this.model, origin, cell)) this.beginCellDrag(origin);
++		if (!this.dragging) return;
+ 		const clicked = this.clickedCell?.cell;
+ 		if (clicked && !sameAnchor(this.model, clicked, cell)) this.clickedCell = null;
++		const focus = this.selection?.focus;
++		if (focus && sameAnchor(this.model, focus, cell)) return;
+ 		this.select(cell, true);
++	}
++
++	private beginCellDrag(origin: CellRef): void {
++		const edit = this.editing;
++		if (!edit) return;
++		this.textDrag = null;
++		this.editing = null;
++		this.dragging = true;
++		this.clickedCell = null;
++		const td = this.cellElement(origin);
++		const changed = edit.input.value !== this.model.getCell(origin.row, origin.col);
++		if (td) {
++			td.classList.remove("is-editing");
++			td.replaceChildren(edit.rendered);
++			if (changed) {
++				td.replaceChildren();
++				td.createDiv({ cls: "dream-table-pending-text", text: edit.input.value });
++			}
++		}
++		if (changed) this.dragEdit = { cell: origin, text: edit.input.value };
++		this.select(origin);
++		this.focusRoot();
++	}
++
++	private readonly onMouseUp = (evt: MouseEvent) => {
++		if (evt.button !== 0) return;
++		if (this.dragging || this.textDrag) this.extendDrag(this.cellAtPoint(evt));
++		this.finishMouseGesture();
+ 	};
+ 
+-	private readonly onMouseUp = () => {
++	private readonly onWindowBlur = () => {
++		this.clickedCell = null;
++		this.finishMouseGesture();
++	};
++
++	private finishMouseGesture(): void {
++		const wasDragging = this.isDragging;
++		this.textDrag = null;
+ 		this.dragging = false;
+ 		if (this.resizing) this.finishResize();
++		if (this.dragEdit) {
++			const { cell, text } = this.dragEdit;
++			this.dragEdit = null;
++			void this.applyChange(model => { model.setCell(cell.row, cell.col, text); });
++		}
++		if (wasDragging) this.options.onSelectionChange?.();
+ 		const clicked = this.clickedCell;
+ 		this.clickedCell = null;
+ 		if (!clicked) return;
+@@ -718,9 +851,10 @@ export class TableEditor {
+ 			const focus = this.selection?.focus;
+ 			if (this.editing || !this.root.isConnected || !focus || !sameAnchor(this.model, focus, clicked.cell)) return;
+ 			if (this.getSelectedRanges().length > 1) return;
+-			this.startEdit(clicked.cell);
++			const caret = clicked.caret;
++			this.startEdit(clicked.cell, undefined, caret === undefined ? undefined : [caret, caret]);
+ 		});
+-	};
++	}
+ 
+ 	/** Shows the resize cursor near column borders. */
+ 	private readonly onHover = (evt: MouseEvent) => {
+@@ -730,15 +864,30 @@ export class TableEditor {
+ 
+ 	private readonly onDocumentMouseMove = (evt: MouseEvent) => {
+ 		const resizing = this.resizing;
++		if (this.dragging || this.textDrag) this.extendDrag(this.cellAtPoint(evt));
+ 		const table = this.tableElement();
+ 		if (!resizing || !table) return;
+ 		evt.preventDefault();
+ 		resizing.widths = resizedWidths(resizing.start, resizing.col, evt.clientX - resizing.startX);
+-		applyColumnWidths(table, resizing.widths);
++		const unchanged = resizing.widths[resizing.col] === resizing.start[resizing.col];
++		applyColumnWidths(table, unchanged ? this.displayedColumnWidths : resizing.widths);
+ 	};
+ 
+ 	// ------------------------------------------------------------- resizing
+ 
++	private lockColumnWidths(): void {
++		if (this.lockedColumnWidths || this.model.hasColumnWidths) return;
++		const table = this.tableElement();
++		if (!table) return;
++		// A col reports its own width even when every cell in it is merged.
++		const widths = Array.from(table.querySelectorAll(":scope > colgroup > col"), col =>
++			col.getBoundingClientRect().width,
++		);
++		if (!widths.some(width => width > 0)) return;
++		this.lockedColumnWidths = widths;
++		applyColumnWidths(table, widths);
++	}
++
+ 	private startResize(col: number, clientX: number): void {
+ 		const table = this.tableElement();
+ 		if (!table) return;
+@@ -747,6 +896,7 @@ export class TableEditor {
+ 		);
+ 		this.resizing = { col, startX: clientX, start, widths: start };
+ 		this.root.classList.add("is-resizing");
++		this.options.onSelectionChange?.();
+ 	}
+ 
+ 	/** Saves the dragged widths as one change. */
+@@ -796,7 +946,9 @@ export class TableEditor {
+ 		const cell = this.cellFromEvent(evt);
+ 		if (!cell || this.editingTarget(evt) || this.columnEdgeAt(evt) !== null) return;
+ 		evt.preventDefault();
+-		this.startEdit(cell);
++		const td = this.cellElement(cell);
++		const caret = td ? caretInMarkdown(td, this.model.getCell(cell.row, cell.col), evt.clientX, evt.clientY) : undefined;
++		this.startEdit(cell, undefined, caret === undefined ? undefined : [caret, caret]);
+ 	};
+ 
+ 	private readonly onContextMenu = async (evt: MouseEvent) => {
+@@ -994,10 +1146,9 @@ export class TableEditor {
+ 	}
+ 
+ 	/**
+-	 * Pastes images (see insertImages) and copied cells. Several cells are
+-	 * written from the selected cell (or the open one) rightwards and down;
+-	 * one cell pasted onto several selected cells fills them all. In an open
+-	 * cell, text that is not a block of cells is pasted as usual.
++	 * Pastes images, copied cells and Markdown tables. Grids are written from
++	 * the selected or open cell rightwards and down. Single cells fill the
++	 * selection, or paste at the caret when editing.
+ 	 */
+ 	private readonly onPaste = (evt: ClipboardEvent) => {
+ 		if (!this.containsFocus) return;
+@@ -1013,18 +1164,31 @@ export class TableEditor {
+ 		}
+ 		const data = evt.clipboardData;
+ 		if (!data || data.getData("text/plain") === "" || !this.selection) return;
+-		const { cells, fromTable } = readCells(data);
+-		const single = cells.length === 1 && cells[0]!.length === 1;
++		const { cells, source } = readCells(data);
++		const width = cells[0]!.length;
++		const isGrid = source === "markdown" || cells.length > 1 || width > 1;
+ 		const editing = this.editing;
+-		// One cell's text, or lines from another app, go in at the caret.
+-		if (editing && (single || (!fromTable && cells[0]!.length === 1))) return;
++		// Ordinary lines of text still paste at the caret in an open cell.
++		if (editing && (!isGrid || (source === "text" && width === 1))) return;
+ 		evt.preventDefault();
+ 		evt.stopPropagation();
+-		this.editing = null;
+ 		const ranges = this.getSelectedRanges();
+ 		const at = snapToAnchor(this.model, editing?.cell ?? { row: ranges[0]!.top, col: ranges[0]!.left });
++		if (
++			source === "markdown" &&
++			cells.some((row, rowOffset) =>
++				row.some((value, colOffset) => value !== "" && this.model.isCovered(at.row + rowOffset, at.col + colOffset)),
++			)
++		) {
++			this.options.onError?.(new Error("部分内容会落入合并单元格。请先拆分粘贴区域中对应的单元格。"));
++			return;
++		}
++		this.editing = null;
+ 		void this.applyChange((model) => {
+-			if (!single) return pasteCells(model, at, cells);
++			if (source === "markdown" && model.collapsed && at.row + cells.length > model.visibleRowCount) {
++				model.collapsed = false;
++			}
++			if (isGrid) return pasteCells(model, at, cells);
+ 			fillCells(model, ranges, cells[0]![0]!);
+ 			return ranges;
+ 		});
+@@ -1134,6 +1298,7 @@ export class TableEditor {
+ 			td.classList.toggle("is-selected", ranges.some((range) => rangeContainsCell(range, row, col)));
+ 			td.classList.toggle("is-focus", focus !== undefined && focus.row === row && focus.col === col);
+ 		}
++		this.options.onSelectionChange?.();
+ 	}
+ 
+ 	/** The cell, or the whole merge it is part of, as a range. */
+@@ -1148,7 +1313,15 @@ export class TableEditor {
+ 	}
+ 
+ 	private cellFromEvent(evt: Event): CellRef | null {
+-		const target = evt.target as Element | null;
++		return this.cellFromTarget(evt.target as Element | null);
++	}
++
++	private cellAtPoint(evt: MouseEvent): CellRef | null {
++		const target = this.doc.elementFromPoint?.(evt.clientX, evt.clientY) ?? (evt.target as Element | null);
++		return this.cellFromTarget(target);
++	}
++
++	private cellFromTarget(target: Element | null): CellRef | null {
+ 		const td = target?.closest?.("td[data-row]") as HTMLTableCellElement | null;
+ 		if (!td || !this.root.contains(td)) return null;
+ 		return { row: Number(td.dataset.row), col: Number(td.dataset.col) };
+diff --git a/src/editor/TableToolbars.ts b/src/editor/TableToolbars.ts
+new file mode 100644
+index 0000000..bf183c0
+--- /dev/null
++++ b/src/editor/TableToolbars.ts
+@@ -0,0 +1,509 @@
++import type { TableModel } from "../model/TableModel";
++import type { CellStyle, HorizontalAlign, ResolvedStyle, VerticalAlign } from "../model/types";
++import { BACKGROUND_SWATCHES, TEXT_SWATCHES } from "./colorPicker";
++import type { TableEditor } from "./TableEditor";
++import { toolIcon, type ToolIcon } from "./toolIcons";
++
++type Panel = "align" | "valign" | "text" | "cell";
++type Format = "bold" | "italic" | "strike" | "underline";
++type Color = "fg" | "textBg" | "bg";
++type Mutation = (model: TableModel) => void;
++
++export interface ToolbarState {
++	panel: Panel | null;
++	hover: boolean;
++	entryX: number | null;
++	space: number;
++	focus: string | null;
++}
++
++interface AlignmentChoice<T> {
++	value: T;
++	label: string;
++	icon: ToolIcon;
++}
++
++const HORIZONTAL: readonly AlignmentChoice<HorizontalAlign>[] = [
++	{ value: "left", label: "左对齐", icon: "horizontal-left" },
++	{ value: "center", label: "水平居中", icon: "horizontal-center" },
++	{ value: "right", label: "右对齐", icon: "horizontal-right" },
++];
++const VERTICAL: readonly AlignmentChoice<VerticalAlign>[] = [
++	{ value: "top", label: "顶端对齐", icon: "vertical-top" },
++	{ value: "middle", label: "垂直居中", icon: "vertical-middle" },
++	{ value: "bottom", label: "底端对齐", icon: "vertical-bottom" },
++];
++const FORMATS: readonly [Format, string][] = [
++	["bold", "加粗"], ["italic", "斜体"], ["strike", "删除线"], ["underline", "下划线"],
++];
++const MARGIN = 8;
++const GAP = 8;
++
++function clampedLeft(left: number, width: number, from: number, to: number): number {
++	return Math.round(Math.max(from, Math.min(left, to - width)));
++}
++
++/** Floating controls for a single rendered table. The view carries their state across writes. */
++export class TableToolbars {
++	private readonly doc: Document;
++	private readonly win: Window;
++	private readonly host: HTMLElement;
++	private readonly tableBar: HTMLElement;
++	private readonly selectionBar: HTMLElement;
++	private readonly panelEl: HTMLElement;
++	private readonly tooltip: HTMLElement;
++	private readonly rowButton: HTMLButtonElement;
++	private readonly columnButton: HTMLButtonElement;
++	private readonly panelButtons = new Map<Panel, HTMLButtonElement>();
++	private readonly formatButtons = new Map<Format, HTMLButtonElement>();
++	private readonly refreshChoices: Array<(styles: ResolvedStyle[]) => void> = [];
++	private readonly observer: ResizeObserver | undefined;
++	private cells: HTMLTableCellElement[] = [];
++	private panel: Panel | null = null;
++	private hoveredTable = false;
++	private entryX: number | null;
++	private hoveredTableBar = false;
++	private hoveredSelectionBar = false;
++	private hoverTimer = 0;
++	private frame = 0;
++	private space = 0;
++	private tooltipControl: HTMLElement | null = null;
++	private restoreFocus: string | null;
++
++	constructor(
++		private readonly editor: TableEditor,
++		private readonly apply: (mutate: Mutation) => void,
++		initial?: ToolbarState,
++	) {
++		this.doc = editor.root.ownerDocument;
++		this.win = this.doc.defaultView!;
++		this.restoreFocus = initial?.focus ?? null;
++		this.entryX = initial?.entryX ?? null;
++		this.host = this.doc.body.createDiv({ cls: "dream-table-tools" });
++		this.tableBar = this.bar("整表工具", "dream-table-tools-table");
++		this.selectionBar = this.bar("选区工具", "dream-table-tools-selection");
++		this.panelEl = this.host.createDiv({ cls: "dream-table-tools-panel", attr: { role: "group" } });
++		this.panelEl.hidden = true;
++		this.tooltip = this.host.createDiv({ cls: "dream-table-tools-tip", attr: { role: "tooltip" } });
++		this.tooltip.hidden = true;
++
++		this.rowButton = this.button(this.tableBar, "header-row", "高亮表头行", "header-row", () => {
++			this.apply(model => { model.highlightHeaderRow = !model.highlightHeaderRow; });
++		});
++		this.columnButton = this.button(this.tableBar, "header-column", "高亮表头列", "header-column", () => {
++			this.apply(model => { model.highlightHeaderColumn = !model.highlightHeaderColumn; });
++		});
++		this.divide(this.tableBar);
++		this.button(this.tableBar, "equal-width", "等列宽", "equal-width", () => this.changeWidths("equal"));
++		this.button(this.tableBar, "fit-width", "自适应列宽", "fit-width", () => this.changeWidths("fit"));
++		this.panelButton("align", "水平对齐", "horizontal-left");
++		this.panelButton("valign", "垂直对齐", "vertical-top");
++		this.divide(this.selectionBar);
++		for (const [format, label] of FORMATS) {
++			this.formatButtons.set(format, this.button(this.selectionBar, format, label, format, () => {
++				this.assign({ [format]: this.formatButtons.get(format)?.getAttribute("aria-pressed") !== "true" });
++			}));
++		}
++		this.divide(this.selectionBar);
++		this.panelButton("text", "文字颜色与文字底色", "text-color");
++		this.panelButton("cell", "单元格底色", "cell-fill");
++
++		this.setPanel(initial?.panel ?? null);
++		this.reserveSpace(initial?.space ?? 0);
++		if (initial?.hover) this.delayHide();
++		editor.root.addEventListener("pointerover", this.onTablePointerOver);
++		editor.root.addEventListener("pointerout", this.onTablePointerOut);
++		this.watchHover(this.tableBar, value => { this.hoveredTableBar = value; });
++		this.watchHover(this.selectionBar, value => { this.hoveredSelectionBar = value; });
++		this.watchHover(this.panelEl, value => { this.hoveredSelectionBar = value; });
++		this.host.addEventListener("mousedown", evt => {
++			// A mouse click on a button should keep the editor's keyboard focus.
++			if ((evt.target as Element).closest("button")) evt.preventDefault();
++		});
++		this.host.addEventListener("pointerover", evt => this.showTooltip(this.control(evt.target)));
++		this.host.addEventListener("pointerout", evt => this.showTooltip(this.control(evt.relatedTarget)));
++		this.host.addEventListener("focusin", evt => this.showTooltip(this.control(evt.target)));
++		this.host.addEventListener("focusout", evt => this.showTooltip(this.control(evt.relatedTarget)));
++		this.doc.addEventListener("keydown", this.onKeyDown, true);
++		this.doc.addEventListener("scroll", this.scheduleLayout, true);
++		this.win.addEventListener("resize", this.scheduleLayout);
++		const ResizeObserver = (this.win as Window & { ResizeObserver?: typeof globalThis.ResizeObserver }).ResizeObserver;
++		this.observer = ResizeObserver ? new ResizeObserver(this.scheduleLayout) : undefined;
++		this.observer?.observe(editor.root);
++	}
++
++	get state(): ToolbarState {
++		return {
++			panel: this.panel,
++			hover: this.hoveredTable || this.hoveredTableBar || Boolean(this.hoverTimer),
++			entryX: this.entryX,
++			space: this.space,
++			focus: this.control(this.doc.activeElement)?.dataset.toolKey ?? this.restoreFocus,
++		};
++	}
++
++	contains(target: Element): boolean {
++		return this.host.contains(target);
++	}
++
++	destroy(): void {
++		this.observer?.disconnect();
++		this.doc.removeEventListener("keydown", this.onKeyDown, true);
++		this.doc.removeEventListener("scroll", this.scheduleLayout, true);
++		this.win.removeEventListener("resize", this.scheduleLayout);
++		this.editor.root.removeEventListener("pointerover", this.onTablePointerOver);
++		this.editor.root.removeEventListener("pointerout", this.onTablePointerOut);
++		this.win.clearTimeout(this.hoverTimer);
++		this.win.cancelAnimationFrame(this.frame);
++		this.host.remove();
++	}
++
++	refresh(): void {
++		const model = this.editor.currentModel;
++		this.rowButton.setAttribute("aria-pressed", String(model.highlightHeaderRow));
++		this.columnButton.setAttribute("aria-pressed", String(model.highlightHeaderColumn));
++		this.cells = Array.from(this.editor.root.querySelectorAll<HTMLTableCellElement>("td.is-selected"))
++			.filter(cell => Number(cell.dataset.row) < model.visibleRowCount);
++		const hasSelection = this.hasCellSelection;
++		if (!hasSelection && this.panel) this.setPanel(null);
++		if (hasSelection && !this.editor.isDragging) this.syncChoices(model);
++		this.syncVisibility();
++	}
++
++	private get hasCellSelection(): boolean {
++		return this.cells.length > 0 && !this.editor.isEditing;
++	}
++
++	private bar(label: string, cls: string): HTMLElement {
++		const bar = this.host.createDiv({ cls: "dream-table-tools-bar " + cls, attr: { role: "toolbar", "aria-label": label } });
++		bar.hidden = true;
++		return bar;
++	}
++
++	private divide(parent: HTMLElement): void {
++		parent.createSpan({ cls: "dream-table-tools-divider", attr: { "aria-hidden": "true" } });
++	}
++
++	private button(parent: HTMLElement, key: string, label: string, icon: ToolIcon | null, action: () => void): HTMLButtonElement {
++		const button = parent.createEl("button", {
++			cls: "dream-table-tool",
++			type: "button",
++			attr: { "aria-label": label, "data-tool-key": key },
++		});
++		if (icon) button.append(toolIcon(this.doc, icon));
++		button.addEventListener("click", action);
++		return button;
++	}
++
++	private panelButton(kind: Panel, label: string, icon: ToolIcon): void {
++		const button = this.button(this.selectionBar, kind, label, icon, () => {
++			this.setPanel(this.panel === kind ? null : kind);
++			this.refresh();
++		});
++		button.append(toolIcon(this.doc, "chevron"));
++		this.panelButtons.set(kind, button);
++	}
++
++	private setPanel(kind: Panel | null): void {
++		this.panel = kind;
++		for (const [key, button] of this.panelButtons) button.setAttribute("aria-expanded", String(key === kind));
++		this.panelEl.replaceChildren();
++		this.refreshChoices.length = 0;
++		if (!kind) return;
++		this.panelEl.setAttribute("aria-label", this.panelButtons.get(kind)!.getAttribute("aria-label")!);
++		switch (kind) {
++			case "align":
++				this.addAlignments("align", HORIZONTAL, "left");
++				break;
++			case "valign":
++				this.addAlignments("valign", VERTICAL, "top");
++				break;
++			case "text":
++				this.addPalette("文字颜色", "fg");
++				this.addPalette("文字底色", "textBg");
++				break;
++			case "cell":
++				this.addPalette("单元格底色", "bg");
++		}
++	}
++
++	private addAlignments<T extends HorizontalAlign | VerticalAlign>(
++		key: "align" | "valign", choices: readonly AlignmentChoice<T>[], fallback: T,
++	): void {
++		const group = this.panelEl.createDiv({ cls: "dream-table-tools-alignment" });
++		for (const { value, label, icon } of choices) {
++			const button = this.button(group, value, label, icon, () => this.assign({ [key]: value }));
++			this.refreshChoices.push(styles => {
++				button.setAttribute("aria-pressed", String(styles.every(style => (style[key] ?? fallback) === value)));
++			});
++		}
++	}
++
++	private addPalette(label: string, key: Color): void {
++		const foreground = key === "fg";
++		const section = this.panelEl.createDiv({ cls: "dream-table-tools-palette", attr: { role: "group", "aria-label": label } });
++		section.createDiv({ cls: "dream-table-tools-palette-label", text: label });
++		const choices = section.createDiv({ cls: "dream-table-tools-swatches" });
++		const addSwatch = (index: number, name: string, value: string | null) => {
++			const icon = value === null ? "clear-color" : foreground ? "letter-a" : null;
++			const button = this.button(choices, key + "-" + index, name, icon, () => this.assign({ [key]: value }));
++			button.classList.add("dream-table-tool-swatch");
++			if (value) button.style.setProperty(foreground ? "--dream-table-swatch-ink" : "--dream-table-swatch-fill", value);
++			this.refreshChoices.push(styles => {
++				button.setAttribute("aria-pressed", String(styles.every(style => (style[key] ?? null) === value)));
++			});
++		};
++		addSwatch(0, "清除" + label, null);
++		const swatches = foreground ? TEXT_SWATCHES : BACKGROUND_SWATCHES;
++		swatches.forEach(({ label: name, value }, index) => addSwatch(index + 1, label + " · " + name, value));
++		const input = choices.createEl("input", {
++			cls: "dream-table-tool-swatch dream-table-tools-custom",
++			type: "color",
++			attr: { "aria-label": "自定义" + label, "data-tool-key": key + "-custom" },
++		});
++		input.addEventListener("change", () => this.assign({ [key]: input.value }));
++		this.refreshChoices.push(styles => {
++			const current = styles[0]?.[key];
++			if (current && /^#[0-9a-f]{6}$/i.test(current) && styles.every(style => style[key] === current)) {
++				input.value = current;
++			}
++		});
++	}
++
++	private syncChoices(model: TableModel): void {
++		const refs = this.cells.map(cell => ({ row: Number(cell.dataset.row), col: Number(cell.dataset.col) }));
++		const styles = refs.map(({ row, col }) => model.getStyle(row, col));
++		for (const [format, button] of this.formatButtons) {
++			const count = styles.filter((style, index) => style[format] ?? (format === "bold" && refs[index]!.row < model.headerRows)).length;
++			button.setAttribute("aria-pressed", count === styles.length ? "true" : count === 0 ? "false" : "mixed");
++		}
++		this.syncAlignment("align", HORIZONTAL, styles, "left");
++		this.syncAlignment("valign", VERTICAL, styles, "top");
++		for (const update of this.refreshChoices) update(styles);
++	}
++
++	private syncAlignment(
++		key: "align" | "valign", choices: readonly AlignmentChoice<string>[], styles: ResolvedStyle[], fallback: string,
++	): void {
++		const button = this.panelButtons.get(key)!;
++		const choice = choices.find(({ value }) => styles.every(style => (style[key] ?? fallback) === value));
++		const icon = (choice ?? choices[0]!).icon;
++		if (button.dataset.icon !== icon) {
++			button.firstElementChild?.replaceWith(toolIcon(this.doc, icon));
++			button.dataset.icon = icon;
++		}
++		button.dataset.tooltip = button.getAttribute("aria-label") + " · " + (choice ? "当前" + choice.label : "混合对齐");
++	}
++
++	private assign(style: CellStyle): void {
++		const ranges = this.editor.getSelectedRanges();
++		if (!this.hasCellSelection || ranges.length === 0) return;
++		this.apply(model => {
++			for (const range of ranges) model.applyStyle(range, style);
++		});
++	}
++
++	private changeWidths(mode: "equal" | "fit"): void {
++		const table = this.editor.root.querySelector<HTMLTableElement>("table.dream-table");
++		const wrapper = table?.parentElement;
++		const model = this.editor.currentModel;
++		if (!table || !wrapper || model.colCount === 0) return;
++		const equal = Math.max(72, Math.floor((wrapper.clientWidth - 1) / model.colCount));
++		const widths = mode === "equal"
++			? model.columnWidths.map(() => equal)
++			: this.editor.measureFitColumnWidths(table);
++		this.apply(next => { widths.forEach((width, col) => next.setColumnWidth(col, width)); });
++	}
++
++	private isTable(target: EventTarget | null): boolean {
++		const table = (target as Element | null)?.closest?.("table.dream-table");
++		return !!table && this.editor.root.contains(table);
++	}
++
++	private readonly onTablePointerOver = (evt: PointerEvent) => {
++		if (!this.isTable(evt.target) || this.hoveredTable) return;
++		this.hoveredTable = true;
++		this.entryX = evt.clientX;
++		this.cancelHide();
++		this.syncVisibility();
++	};
++
++	private readonly onTablePointerOut = (evt: PointerEvent) => {
++		if (!this.hoveredTable || this.isTable(evt.relatedTarget)) return;
++		this.hoveredTable = false;
++		this.delayHide();
++	};
++
++	private watchHover(el: HTMLElement, set: (value: boolean) => void): void {
++		el.addEventListener("pointerenter", () => {
++			set(true);
++			this.syncVisibility();
++		});
++		el.addEventListener("pointerleave", () => {
++			set(false);
++			this.delayHide();
++		});
++	}
++
++	private cancelHide(): void {
++		this.win.clearTimeout(this.hoverTimer);
++		this.hoverTimer = 0;
++	}
++
++	private delayHide(): void {
++		this.cancelHide();
++		this.hoverTimer = this.win.setTimeout(() => {
++			this.hoverTimer = 0;
++			this.syncVisibility();
++		}, 140);
++	}
++
++	private readonly onKeyDown = (evt: KeyboardEvent) => {
++		const target = evt.target as Element | null;
++		if (!this.panel || evt.key !== "Escape" || !target ||
++			(!this.contains(target) && !this.editor.root.contains(target))) return;
++		evt.preventDefault();
++		evt.stopPropagation();
++		const button = this.panelButtons.get(this.panel);
++		this.setPanel(null);
++		this.syncVisibility();
++		if (this.contains(target)) button?.focus({ preventScroll: true });
++	};
++
++	private syncVisibility(): void {
++		const dragging = this.editor.isDragging;
++		this.selectionBar.hidden = dragging || !this.hasCellSelection;
++		if (this.selectionBar.hidden) this.hoveredSelectionBar = false;
++		this.panelEl.hidden = this.selectionBar.hidden || this.panel === null;
++		const hovered = this.hoveredTable || this.hoveredTableBar || Boolean(this.hoverTimer);
++		this.tableBar.hidden = dragging || !hovered || this.hoveredSelectionBar || !this.panelEl.hidden;
++		if (this.tableBar.hidden && this.selectionBar.hidden && !dragging) this.reserveSpace(0);
++		this.layout();
++	}
++
++	private reserveSpace(height: number): void {
++		if (height === this.space) return;
++		this.space = height;
++		this.editor.root.style.paddingTop = height ? height + "px" : "";
++	}
++
++	private readonly scheduleLayout = () => {
++		if (this.frame || (this.tableBar.hidden && this.selectionBar.hidden)) return;
++		this.frame = this.win.requestAnimationFrame(() => {
++			this.frame = 0;
++			this.layout();
++		});
++	};
++
++	private layout(): void {
++		const wrapper = this.editor.root.querySelector<HTMLElement>(".dream-table-wrapper");
++		const table = wrapper?.querySelector("table");
++		if (!wrapper || !table || !this.editor.root.isConnected || (this.tableBar.hidden && this.selectionBar.hidden)) {
++			this.host.style.visibility = "hidden";
++			return;
++		}
++		const viewport = this.editor.root.closest(".cm-scroller, .markdown-preview-view")?.getBoundingClientRect();
++		const pane = viewport ?? this.doc.documentElement.getBoundingClientRect();
++		const visibleTop = Math.max(0, pane.top);
++		const visibleBottom = Math.min(this.win.innerHeight, pane.bottom);
++		const visibleLeft = Math.max(MARGIN, pane.left);
++		const visibleRight = Math.min(this.win.innerWidth - MARGIN, pane.right);
++		const wrapperRect = wrapper.getBoundingClientRect();
++		const boundaries = {
++			top: Math.max(visibleTop, wrapperRect.top),
++			bottom: Math.min(visibleBottom, wrapperRect.bottom),
++			left: Math.max(visibleLeft, wrapperRect.left),
++			right: Math.min(visibleRight, wrapperRect.right),
++		};
++		const rects = this.selectionBar.hidden ? [] : this.cells.map(cell => cell.getBoundingClientRect()).filter(rect =>
++			rect.width > 0 && rect.height > 0 && rect.bottom > boundaries.top && rect.top < boundaries.bottom &&
++			rect.right > boundaries.left && rect.left < boundaries.right,
++		);
++		const tableRect = table.getBoundingClientRect();
++		const selectionTop = rects.length ? Math.max(boundaries.top, Math.min(...rects.map(rect => rect.top))) : Infinity;
++		const barTop = selectionTop - this.selectionBar.offsetHeight - GAP;
++		const panelTop = this.panelEl.hidden ? barTop : barTop - this.panelEl.offsetHeight - GAP;
++		const tableTop = Math.max(boundaries.top, tableRect.top);
++		const hoverTop = this.tableBar.hidden ? Infinity : tableTop - this.tableBar.offsetHeight - GAP;
++		const required = Math.min(panelTop, hoverTop);
++		if (required < MARGIN && wrapperRect.top + 1 >= visibleTop && this.space < this.win.innerHeight / 2) {
++			this.reserveSpace(Math.ceil(this.space + MARGIN - required));
++			this.scheduleLayout();
++			return;
++		}
++		this.host.style.visibility = "";
++		this.selectionBar.style.visibility = this.panelEl.style.visibility = rects.length ? "" : "hidden";
++		if (rects.length) {
++			const left = Math.max(boundaries.left, Math.min(...rects.map(rect => rect.left)));
++			const right = Math.min(boundaries.right, Math.max(...rects.map(rect => rect.right)));
++			this.place(this.selectionBar, (left + right - this.selectionBar.offsetWidth) / 2, barTop, visibleLeft, visibleRight);
++			if (this.panel && !this.panelEl.hidden) {
++				const trigger = this.panelButtons.get(this.panel)!.getBoundingClientRect();
++				this.place(this.panelEl, trigger.left, panelTop, visibleLeft, visibleRight);
++			}
++		}
++		this.tableBar.style.visibility = hoverTop === Infinity || tableTop >= boundaries.bottom ? "hidden" : "";
++		if (!this.tableBar.hidden) {
++			const width = this.tableBar.offsetWidth;
++			const height = this.tableBar.offsetHeight;
++			const center = this.entryX ?? (boundaries.left + boundaries.right) / 2;
++			const x = clampedLeft(center - width / 2, width, visibleLeft, visibleRight);
++			const selection = this.selectionBar.getBoundingClientRect();
++			const overlaps = rects.length > 0 && hoverTop < selection.bottom && hoverTop + height > selection.top &&
++				x < selection.right && x + width > selection.left;
++			const y = overlaps ? selection.top - height - GAP : hoverTop;
++			this.tableBar.style.visibility = y + height < 0 || tableTop >= boundaries.bottom ? "hidden" : "";
++			this.tableBar.style.left = x + "px";
++			this.tableBar.style.top = Math.floor(y) + "px";
++		}
++		if (this.restoreFocus) {
++			const control = Array.from(this.host.querySelectorAll<HTMLElement>("[data-tool-key]"))
++				.find(el => el.dataset.toolKey === this.restoreFocus && !el.closest("[hidden]"));
++			this.restoreFocus = null;
++			control?.focus({ preventScroll: true });
++		}
++		this.layoutTooltip();
++	}
++
++	private place(el: HTMLElement, left: number, top: number, from = MARGIN, to = this.win.innerWidth - MARGIN): void {
++		el.style.left = clampedLeft(left, el.offsetWidth, from, to) + "px";
++		el.style.top = Math.floor(top) + "px";
++	}
++
++	private control(target: EventTarget | null): HTMLElement | null {
++		const control = (target as Element | null)?.closest?.<HTMLElement>("[data-tool-key]");
++		return control && this.contains(control) ? control : null;
++	}
++
++	private showTooltip(control: HTMLElement | null): void {
++		this.tooltipControl = control;
++		this.layoutTooltip();
++	}
++
++	private layoutTooltip(): void {
++		const button = this.tooltipControl;
++		if (!button?.isConnected || !button.getClientRects().length ||
++			this.win.getComputedStyle(button).visibility === "hidden") {
++			this.tooltip.hidden = true;
++			return;
++		}
++		this.tooltip.textContent = button.dataset.tooltip ?? button.getAttribute("aria-label");
++		this.tooltip.hidden = false;
++		const rect = button.getBoundingClientRect();
++		const width = this.tooltip.offsetWidth;
++		const height = this.tooltip.offsetHeight;
++		let x = (rect.left + rect.right - width) / 2;
++		let y = rect.top - height - GAP;
++		if (this.selectionBar.contains(button) && !this.panelEl.hidden) {
++			const panel = this.panelEl.getBoundingClientRect();
++			if (x < panel.right && x + width > panel.left && y < panel.bottom && y + height > panel.top) y = panel.top - height - GAP;
++		}
++		if (y < MARGIN) {
++			const group = button.closest(".dream-table-tools-bar, .dream-table-tools-panel")!.getBoundingClientRect();
++			if (group.right + width + GAP <= this.win.innerWidth - MARGIN) x = group.right + GAP;
++			else if (group.left - width - GAP >= MARGIN) x = group.left - width - GAP;
++			y = Math.max(MARGIN, y);
++		}
++		this.place(this.tooltip, x, y);
++	}
++}
+diff --git a/src/editor/actions.ts b/src/editor/actions.ts
+index 9687af9..1d002e1 100644
+--- a/src/editor/actions.ts
++++ b/src/editor/actions.ts
+@@ -1,6 +1,6 @@
+ import { isSingleCell, rangesEqual, rangesIntersect } from "../model/range";
+ import type { TableModel } from "../model/TableModel";
+-import { roundLineHeight } from "../model/schema";
++import { mergeCrossesHeader, roundLineHeight } from "../model/schema";
+ import type { BorderStyle, CellStyle, HorizontalAlign, Range, Script } from "../model/types";
+ 
+ /**
+@@ -65,11 +65,13 @@ function alignChecked(value: HorizontalAlign) {
+ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	{
+ 		id: "merge",
+-		title: "Merge cells",
++		title: "合并单元格",
+ 		icon: "combine",
+ 		section: "merge",
+ 		isEnabled: (model, range) =>
+-			!isSingleCell(range) && !model.merges.some((m) => rangesEqual(m, range)),
++			!isSingleCell(range) &&
++			!mergeCrossesHeader(range, model.headerRows) &&
++			!model.merges.some((m) => rangesEqual(m, range)),
+ 		run: (model, range) => {
+ 			model.merge(range);
+ 			return range;
+@@ -77,7 +79,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "unmerge",
+-		title: "Unmerge cells",
++		title: "取消合并单元格",
+ 		icon: "split",
+ 		section: "merge",
+ 		isEnabled: (model, range) => model.merges.some((m) => rangesIntersect(m, range)),
+@@ -88,7 +90,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "insert-row-above",
+-		title: "Insert row above",
++		title: "在上方插入行",
+ 		icon: "arrow-up-to-line",
+ 		section: "structure",
+ 		run: (model, range) => {
+@@ -98,7 +100,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "insert-row-below",
+-		title: "Insert row below",
++		title: "在下方插入行",
+ 		icon: "arrow-down-to-line",
+ 		section: "structure",
+ 		run: (model, range) => {
+@@ -109,7 +111,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "insert-column-left",
+-		title: "Insert column left",
++		title: "在左侧插入列",
+ 		icon: "arrow-left-to-line",
+ 		section: "structure",
+ 		run: (model, range) => {
+@@ -119,7 +121,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "insert-column-right",
+-		title: "Insert column right",
++		title: "在右侧插入列",
+ 		icon: "arrow-right-to-line",
+ 		section: "structure",
+ 		run: (model, range) => {
+@@ -130,7 +132,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "reset-widths",
+-		title: "Reset column widths",
++		title: "重置列宽",
+ 		icon: "move-horizontal",
+ 		section: "structure",
+ 		isEnabled: (model) => model.hasColumnWidths,
+@@ -141,7 +143,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "set-header",
+-		title: "Make header (rows up to here)",
++		title: "将本行及上方行设为表头",
+ 		icon: "panel-top",
+ 		section: "header",
+ 		isEnabled: (model, range) =>
+@@ -153,7 +155,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "remove-header",
+-		title: "Remove header",
++		title: "取消表头",
+ 		icon: "panel-top-close",
+ 		section: "header",
+ 		isEnabled: (model) => model.headerRows > 0,
+@@ -164,7 +166,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "toggle-collapse",
+-		title: "Collapse table",
++		title: "折叠表格",
+ 		icon: "chevrons-down-up",
+ 		section: "header",
+ 		isEnabled: (model) => model.headerRows > 0,
+@@ -176,7 +178,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "freeze-rows",
+-		title: "Freeze rows up to here",
++		title: "冻结到本行",
+ 		icon: "lock",
+ 		section: "freeze",
+ 		isEnabled: (model, range) => model.freezeRows !== range.bottom + 1,
+@@ -187,7 +189,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "freeze-cols",
+-		title: "Freeze columns up to here",
++		title: "冻结到本列",
+ 		icon: "lock",
+ 		section: "freeze",
+ 		isEnabled: (model, range) => model.freezeCols !== range.right + 1,
+@@ -198,7 +200,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "unfreeze",
+-		title: "Unfreeze rows and columns",
++		title: "取消冻结行列",
+ 		icon: "lock-open",
+ 		section: "freeze",
+ 		isEnabled: (model) => model.freezeRows > 0 || model.freezeCols > 0,
+@@ -210,7 +212,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "delete-rows",
+-		title: "Delete row",
++		title: "删除行",
+ 		icon: "trash-2",
+ 		section: "delete",
+ 		// Keep at least one row so the table never disappears.
+@@ -222,7 +224,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	{
+ 		id: "delete-columns",
+-		title: "Delete column",
++		title: "删除列",
+ 		icon: "trash-2",
+ 		section: "delete",
+ 		isEnabled: (model, range) => colCount(range) < model.colCount,
+@@ -233,7 +235,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	},
+ 	multiRange({
+ 		id: "clear-content",
+-		title: "Clear content",
++		title: "清空内容",
+ 		icon: "eraser",
+ 		section: "delete",
+ 		runAll: (model, ranges) => {
+@@ -242,7 +244,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "bold",
+-		title: "Bold",
++		title: "加粗",
+ 		icon: "bold",
+ 		section: "format",
+ 		isChecked: (model, range) => model.getStyle(range.top, range.left).bold === true,
+@@ -250,7 +252,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "italic",
+-		title: "Italic",
++		title: "斜体",
+ 		icon: "italic",
+ 		section: "format",
+ 		isChecked: (model, range) => model.getStyle(range.top, range.left).italic === true,
+@@ -258,7 +260,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "subscript",
+-		title: "Subscript",
++		title: "下标",
+ 		icon: "subscript",
+ 		section: "format",
+ 		isChecked: (model, range) => model.getStyle(range.top, range.left).script === "sub",
+@@ -266,7 +268,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "superscript",
+-		title: "Superscript",
++		title: "上标",
+ 		icon: "superscript",
+ 		section: "format",
+ 		isChecked: (model, range) => model.getStyle(range.top, range.left).script === "sup",
+@@ -274,7 +276,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "align-left",
+-		title: "Align left",
++		title: "左对齐",
+ 		icon: "align-left",
+ 		section: "format",
+ 		isChecked: alignChecked("left"),
+@@ -282,7 +284,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "align-center",
+-		title: "Align center",
++		title: "居中对齐",
+ 		icon: "align-center",
+ 		section: "format",
+ 		isChecked: alignChecked("center"),
+@@ -290,7 +292,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "align-right",
+-		title: "Align right",
++		title: "右对齐",
+ 		icon: "align-right",
+ 		section: "format",
+ 		isChecked: alignChecked("right"),
+@@ -298,7 +300,7 @@ export const TABLE_ACTIONS: readonly TableAction[] = [
+ 	}),
+ 	multiRange({
+ 		id: "clear-formatting",
+-		title: "Clear formatting",
++		title: "清除格式",
+ 		icon: "remove-formatting",
+ 		section: "format",
+ 		isEnabled: (model, range) => model.styles.some((rule) => rangesIntersect(rule.range, range)),
+diff --git a/src/editor/borderPicker.ts b/src/editor/borderPicker.ts
+index d138e64..a6b9108 100644
+--- a/src/editor/borderPicker.ts
++++ b/src/editor/borderPicker.ts
+@@ -1,6 +1,6 @@
+ import { isValidBorderWidth } from "../model/schema";
+ import { BORDER_STYLES, MAX_BORDER_WIDTH, MIN_BORDER_WIDTH, type BorderStyle } from "../model/types";
+-import type { Swatch } from "./colorPicker";
++import { THEME_COLORS, type Swatch } from "./colorPicker";
+ 
+ /** A border choice where null means "not set here" (inherit from the next level). */
+ export interface BorderChoice {
+@@ -11,13 +11,19 @@ export interface BorderChoice {
+ 
+ export const BORDER_WIDTH_PRESETS: readonly number[] = [1, 2, 3, 4, 6];
+ 
+-const THEME_COLORS = ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink"] as const;
++const BORDER_STYLE_LABELS = {
++	solid: "实线",
++	dashed: "虚线",
++	dotted: "点线",
++	double: "双线",
++	none: "无边框",
++} satisfies Record<BorderStyle, string>;
+ 
+ export const BORDER_SWATCHES: readonly Swatch[] = [
+-	{ label: "Text", value: "var(--text-normal)" },
+-	{ label: "Muted", value: "var(--text-muted)" },
+-	{ label: "Faint", value: "var(--text-faint)" },
+-	...THEME_COLORS.map((name) => ({ label: name[0]!.toUpperCase() + name.slice(1), value: `var(--color-${name})` })),
++	{ label: "正文色", value: "var(--text-normal)" },
++	{ label: "次要文字色", value: "var(--text-muted)" },
++	{ label: "淡色文字", value: "var(--text-faint)" },
++	...THEME_COLORS.map(([name, label]) => ({ label, value: `var(--color-${name})` })),
+ ];
+ 
+ export interface BorderPickerOptions {
+@@ -29,7 +35,7 @@ export interface BorderPickerOptions {
+ 
+ /**
+  * Builds a border editor: style, width and color rows (each with a
+- * "Default" choice meaning inherit), a live preview, and Reset/Apply.
++ * "默认" choice meaning inherit), a live preview, and Reset/Apply.
+  */
+ export function buildBorderPicker(container: HTMLElement, options: BorderPickerOptions): void {
+ 	const doc = container.ownerDocument;
+@@ -71,13 +77,13 @@ export function buildBorderPicker(container: HTMLElement, options: BorderPickerO
+ 		return row;
+ 	}
+ 
+-	optionRow("Style", "style", [
+-		{ label: "Default", value: null },
+-		...BORDER_STYLES.map((s) => ({ label: s[0]!.toUpperCase() + s.slice(1), value: s })),
++	optionRow("线型", "style", [
++		{ label: "默认", value: null },
++		...BORDER_STYLES.map((style) => ({ label: BORDER_STYLE_LABELS[style], value: style })),
+ 	]);
+ 
+-	const widthRow = optionRow("Width", "width", [
+-		{ label: "Default", value: null },
++	const widthRow = optionRow("宽度", "width", [
++		{ label: "默认", value: null },
+ 		...BORDER_WIDTH_PRESETS.map((w) => ({ label: `${w}px`, value: w })),
+ 	]);
+ 	const widthInput = widthRow.querySelector(".dream-table-border-options")!.createEl("input", {
+@@ -88,7 +94,7 @@ export function buildBorderPicker(container: HTMLElement, options: BorderPickerO
+ 			min: String(MIN_BORDER_WIDTH),
+ 			max: String(MAX_BORDER_WIDTH),
+ 			step: "1",
+-			"aria-label": "Custom border width in px",
++			"aria-label": "自定义边框宽度（像素）",
+ 		},
+ 	});
+ 	widthInput.addEventListener("input", () => {
+@@ -104,14 +110,14 @@ export function buildBorderPicker(container: HTMLElement, options: BorderPickerO
+ 		if (doc.activeElement !== widthInput) widthInput.value = choice.width === null ? "" : String(choice.width);
+ 	});
+ 
+-	const colorRow = optionRow("Color", "color", [
+-		{ label: "Default", value: null },
++	const colorRow = optionRow("颜色", "color", [
++		{ label: "默认", value: null },
+ 		...BORDER_SWATCHES.map((s) => ({ label: s.label, value: s.value, swatch: s.value })),
+ 	]);
+ 	const colorInput = colorRow.querySelector(".dream-table-border-options")!.createEl("input", {
+ 		type: "color",
+-		title: "Custom color",
+-		attr: { "aria-label": "Custom border color" },
++		title: "自定义颜色",
++		attr: { "aria-label": "自定义边框颜色" },
+ 	});
+ 	colorInput.addEventListener("input", () => {
+ 		choice.color = colorInput.value;
+@@ -122,7 +128,7 @@ export function buildBorderPicker(container: HTMLElement, options: BorderPickerO
+ 		colorInput.classList.toggle("is-active", custom);
+ 		if (custom) colorInput.value = choice.color!;
+ 	});
+-	const preview = root.createDiv({ cls: "dream-table-border-preview", text: "Preview" });
++	const preview = root.createDiv({ cls: "dream-table-border-preview", text: "预览" });
+ 	refreshers.push(() => {
+ 		preview.style.borderWidth = choice.width === null ? "" : `${choice.width}px`;
+ 		preview.style.borderStyle = choice.style ?? "";
+@@ -132,7 +138,7 @@ export function buildBorderPicker(container: HTMLElement, options: BorderPickerO
+ 	const footer = root.createDiv({ cls: "dream-table-border-footer" });
+ 	const reset = footer.createEl("button", { type: "button", text: options.resetLabel });
+ 	reset.addEventListener("click", () => options.onApply({ color: null, width: null, style: null }));
+-	const apply = footer.createEl("button", { type: "button", cls: "mod-cta", text: "Apply" });
++	const apply = footer.createEl("button", { type: "button", cls: "mod-cta", text: "应用" });
+ 	apply.addEventListener("click", () => options.onApply({ ...choice }));
+ 
+ 	refresh();
+diff --git a/src/editor/caret.ts b/src/editor/caret.ts
+new file mode 100644
+index 0000000..53b1454
+--- /dev/null
++++ b/src/editor/caret.ts
+@@ -0,0 +1,66 @@
++/** Maps the caret in the rendered cell to the Markdown that produced it. */
++export function caretInMarkdown(cell: HTMLElement, markdown: string, x: number, y: number): number | undefined {
++	if (!markdown) return 0;
++	const doc = cell.ownerDocument;
++	const locate = (left: number, top: number) => {
++		const modern = doc.caretPositionFromPoint?.(left, top);
++		const legacy = modern ? null : doc.caretRangeFromPoint?.(left, top);
++		const node = modern?.offsetNode ?? legacy?.startContainer;
++		const offset = modern?.offset ?? legacy?.startOffset;
++		return node?.nodeType === 3 && cell.contains(node) && offset !== undefined
++			? { node: node as Text, offset }
++			: undefined;
++	};
++
++	const nodes: Text[] = [];
++	const walker = doc.createTreeWalker(cell, 4);
++	while (walker.nextNode()) {
++		const text = walker.currentNode as Text;
++		if (text.data && !text.parentElement?.closest("button, svg, script, style")) nodes.push(text);
++	}
++
++	let hit = locate(x, y);
++	if (!hit || !nodes.includes(hit.node)) {
++		// Padding or the space after a wrapped line has no caret of its own.
++		const range = doc.createRange();
++		let line: DOMRect | undefined;
++		let distance = Infinity;
++		for (const text of nodes) {
++			range.selectNodeContents(text);
++			for (const rect of Array.from(range.getClientRects?.() ?? [])) {
++				if (rect.width <= 0 || rect.height <= 0) continue;
++				const dy = Math.max(rect.top - y, y - rect.bottom, 0);
++				const dx = Math.max(rect.left - x, x - rect.right, 0);
++				const weight = dy * Math.max(cell.clientWidth, 1) + dx;
++				if (weight < distance) {
++					line = rect;
++					distance = weight;
++				}
++			}
++		}
++		if (line) {
++			const inset = Math.min(.5, line.width / 2);
++			hit = locate(Math.min(line.right - inset, Math.max(line.left + inset, x)), (line.top + line.bottom) / 2);
++		}
++	}
++	if (!hit) return undefined;
++
++	let cursor = 0;
++	for (const node of nodes) {
++		const rendered = node.data;
++		const start = markdown.indexOf(rendered, cursor);
++		if (start >= 0) {
++			if (node === hit.node) return start + hit.offset;
++			cursor = start + rendered.length;
++			continue;
++		}
++		// Renderers can collapse whitespace or remove Markdown tokens within a text run.
++		const count = node === hit.node ? hit.offset : rendered.length;
++		for (const symbol of rendered.slice(0, count)) {
++			const index = markdown.indexOf(symbol, cursor);
++			if (index >= 0) cursor = index + symbol.length;
++		}
++		if (node === hit.node) return cursor;
++	}
++	return undefined;
++}
+diff --git a/src/editor/clipboard.ts b/src/editor/clipboard.ts
+index 7845226..fa8b31e 100644
+--- a/src/editor/clipboard.ts
++++ b/src/editor/clipboard.ts
+@@ -1,3 +1,4 @@
++import { findMarkdownTable, parseMarkdownTable } from "../convert";
+ import type { TableModel } from "../model/TableModel";
+ import type { CellRef, Range } from "../model/types";
+ 
+@@ -126,13 +127,22 @@ export function writeCells(data: DataTransfer, cells: string[][]): void {
+ 	data.setData(CELLS_FORMAT, JSON.stringify(cells));
+ }
+ 
+-/** Pasted cells, and whether they came from a table (rather than another app). */
+-export function readCells(data: DataTransfer): { cells: string[][]; fromTable: boolean } {
++/** Pasted cells and the format that supplied them. */
++export function readCells(data: DataTransfer): { cells: string[][]; source: "dream-table" | "markdown" | "text" } {
+ 	const cells = parseCells(data.getData(CELLS_FORMAT));
+-	if (cells) return { cells, fromTable: true };
++	if (cells) return { cells, source: "dream-table" };
+ 	const text = data.getData("text/plain");
+-	if (lastCopied && lastCopied.text === text) return { cells: lastCopied.cells, fromTable: true };
+-	return { cells: parseTsv(text), fromTable: false };
++	if (lastCopied && lastCopied.text === text) return { cells: lastCopied.cells, source: "dream-table" };
++	const markdown = parseClipboardMarkdownTable(text);
++	return markdown ? { cells: markdown, source: "markdown" } : { cells: parseTsv(text), source: "text" };
++}
++
++/** Only a complete pipe table should replace cells instead of pasting as text. */
++function parseClipboardMarkdownTable(text: string): string[][] | null {
++	const lines = text.trim().split(/\r\n?|\n/).map((line) => line.trim());
++	const table = findMarkdownTable((line) => lines[line]!, lines.length, 0);
++	if (!table || table.location.lineEnd !== lines.length - 1) return null;
++	return parseMarkdownTable(lines.map((line) => line.slice(table.prefix.length)))?.rows ?? null;
+ }
+ 
+ /** CELLS_FORMAT data as cells, or null when it is missing or malformed. */
+diff --git a/src/editor/colorPicker.ts b/src/editor/colorPicker.ts
+index 837b32f..f97ee14 100644
+--- a/src/editor/colorPicker.ts
++++ b/src/editor/colorPicker.ts
+@@ -3,18 +3,25 @@ export interface Swatch {
+ 	value: string;
+ }
+ 
+-const THEME_COLORS = ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink"] as const;
+-
+-const capitalize = (s: string) => s[0]!.toUpperCase() + s.slice(1);
++export const THEME_COLORS = [
++	["red", "红色"],
++	["orange", "橙色"],
++	["yellow", "黄色"],
++	["green", "绿色"],
++	["cyan", "青色"],
++	["blue", "蓝色"],
++	["purple", "紫色"],
++	["pink", "粉色"],
++] as const;
+ 
+ /** Soft theme-aware fills that keep text readable in light and dark mode. */
+-export const BACKGROUND_SWATCHES: readonly Swatch[] = THEME_COLORS.map((name) => ({
+-	label: capitalize(name),
++export const BACKGROUND_SWATCHES: readonly Swatch[] = THEME_COLORS.map(([name, label]) => ({
++	label,
+ 	value: `rgba(var(--color-${name}-rgb), 0.2)`,
+ }));
+ 
+-export const TEXT_SWATCHES: readonly Swatch[] = THEME_COLORS.map((name) => ({
+-	label: capitalize(name),
++export const TEXT_SWATCHES: readonly Swatch[] = THEME_COLORS.map(([name, label]) => ({
++	label,
+ 	value: `var(--color-${name})`,
+ }));
+ 
+@@ -26,7 +33,7 @@ export interface ColorPickerOptions {
+ 	onPick: (color: string | null) => void;
+ }
+ 
+-/** Builds the swatch grid, a "None" button, and a custom color input. */
++/** Builds the swatch grid, a "无颜色" button, and a custom color input. */
+ export function buildColorPicker(container: HTMLElement, options: ColorPickerOptions): void {
+ 	const root = container.createDiv({ cls: "dream-table-color-picker" });
+ 
+@@ -45,10 +52,10 @@ export function buildColorPicker(container: HTMLElement, options: ColorPickerOpt
+ 
+ 	const footer = root.createDiv({ cls: "dream-table-color-footer" });
+ 
+-	const none = footer.createEl("button", { type: "button", text: "None" });
++	const none = footer.createEl("button", { type: "button", text: "无颜色" });
+ 	none.addEventListener("click", () => options.onPick(null));
+ 
+-	const custom = footer.createEl("label", { cls: "dream-table-custom-color", text: "Custom: " });
++	const custom = footer.createEl("label", { cls: "dream-table-custom-color", text: "自定义 " });
+ 	const input = custom.createEl("input", { type: "color" });
+ 	if (options.current && /^#[0-9a-f]{6}$/i.test(options.current)) input.value = options.current;
+ 	input.addEventListener("change", () => options.onPick(input.value));
+diff --git a/src/editor/fontPicker.ts b/src/editor/fontPicker.ts
+index b22a846..5285cfd 100644
+--- a/src/editor/fontPicker.ts
++++ b/src/editor/fontPicker.ts
+@@ -3,11 +3,11 @@ import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "../model/types";
+ import { buildValuePicker, type ValuePreset } from "./valuePicker";
+ 
+ export const FONT_SIZE_PRESETS: readonly ValuePreset[] = [
+-	{ label: "Tiny", value: 10 },
+-	{ label: "Small", value: 13 },
+-	{ label: "Normal", value: 16 },
+-	{ label: "Large", value: 20 },
+-	{ label: "Huge", value: 28 },
++	{ label: "极小", value: 10 },
++	{ label: "小", value: 13 },
++	{ label: "标准", value: 16 },
++	{ label: "大", value: 20 },
++	{ label: "极大", value: 28 },
+ ];
+ 
+ export interface FontFamilyPreset {
+@@ -17,12 +17,12 @@ export interface FontFamilyPreset {
+ 
+ /** Theme fonts first, so tables follow the user's appearance settings. */
+ export const FONT_FAMILY_PRESETS: readonly FontFamilyPreset[] = [
+-	{ label: "Text", value: "var(--font-text)" },
+-	{ label: "Interface", value: "var(--font-interface)" },
+-	{ label: "Monospace", value: "var(--font-monospace)" },
+-	{ label: "Serif", value: "Georgia, serif" },
+-	{ label: "Sans-serif", value: "Arial, Helvetica, sans-serif" },
+-	{ label: "Handwriting", value: '"Comic Sans MS", cursive' },
++	{ label: "正文字体", value: "var(--font-text)" },
++	{ label: "界面字体", value: "var(--font-interface)" },
++	{ label: "等宽字体", value: "var(--font-monospace)" },
++	{ label: "衬线字体", value: "Georgia, serif" },
++	{ label: "无衬线字体", value: "Arial, Helvetica, sans-serif" },
++	{ label: "手写字体", value: '"Comic Sans MS", cursive' },
+ ];
+ 
+ export interface FontSizePickerOptions {
+@@ -81,7 +81,7 @@ export function buildFontFamilyPicker(container: HTMLElement, options: FontFamil
+ 	reset.addEventListener("click", () => options.onPick(null));
+ 
+ 	const custom = footer.createEl("label", { cls: "dream-table-value-custom dream-table-font-family-custom" });
+-	custom.append("Custom: ");
++	custom.append("自定义 ");
+ 	const input = custom.createEl("input", { type: "text", placeholder: '"Fira Code", monospace' });
+ 	input.spellcheck = false;
+ 	if (options.current !== null && !FONT_FAMILY_PRESETS.some((p) => p.value === options.current)) {
+@@ -89,7 +89,7 @@ export function buildFontFamilyPicker(container: HTMLElement, options: FontFamil
+ 	}
+ 	custom.append(" ");
+ 
+-	const apply = custom.createEl("button", { type: "button", text: "Apply" });
++	const apply = custom.createEl("button", { type: "button", text: "应用" });
+ 
+ 	const submit = () => {
+ 		const value = input.value.trim();
+diff --git a/src/editor/paddingPicker.ts b/src/editor/paddingPicker.ts
+index 161bf38..e062d5d 100644
+--- a/src/editor/paddingPicker.ts
++++ b/src/editor/paddingPicker.ts
+@@ -3,19 +3,19 @@ import { MAX_LINE_HEIGHT, MAX_PADDING, MIN_LINE_HEIGHT, MIN_PADDING } from "../m
+ import { buildValuePicker, type ValuePreset } from "./valuePicker";
+ 
+ export const PADDING_PRESETS: readonly ValuePreset[] = [
+-	{ label: "None", value: 0 },
+-	{ label: "Compact", value: 4 },
+-	{ label: "Normal", value: 8 },
+-	{ label: "Relaxed", value: 12 },
+-	{ label: "Spacious", value: 20 },
++	{ label: "无", value: 0 },
++	{ label: "紧凑", value: 4 },
++	{ label: "标准", value: 8 },
++	{ label: "宽松", value: 12 },
++	{ label: "宽敞", value: 20 },
+ ];
+ 
+ export const LINE_HEIGHT_PRESETS: readonly ValuePreset[] = [
+-	{ label: "Tight", value: 1 },
+-	{ label: "Snug", value: 1.25 },
+-	{ label: "Normal", value: 1.5 },
+-	{ label: "Relaxed", value: 1.75 },
+-	{ label: "Loose", value: 2 },
++	{ label: "紧密", value: 1 },
++	{ label: "略紧", value: 1.25 },
++	{ label: "标准", value: 1.5 },
++	{ label: "宽松", value: 1.75 },
++	{ label: "疏松", value: 2 },
+ ];
+ 
+ export interface SpacingPickerOptions {
+diff --git a/src/editor/presetPicker.ts b/src/editor/presetPicker.ts
+index 550030e..8560322 100644
+--- a/src/editor/presetPicker.ts
++++ b/src/editor/presetPicker.ts
+@@ -14,7 +14,7 @@ const lastCol = (model: TableModel) => model.colCount - 1;
+ export const TABLE_PRESETS: readonly TablePreset[] = [
+ 	{
+ 		id: "header-row",
+-		title: "Header row",
++		title: "表头行",
+ 		// The top row becomes the header, if there is none yet.
+ 		apply: (model, color) => {
+ 			if (model.rowCount === 0 || model.colCount === 0) return;
+@@ -27,7 +27,7 @@ export const TABLE_PRESETS: readonly TablePreset[] = [
+ 	},
+ 	{
+ 		id: "header-column",
+-		title: "Header column",
++		title: "表头列",
+ 		apply: (model, color) => {
+ 			if (model.rowCount === 0 || model.colCount === 0) return;
+ 			model.applyStyle({ top: 0, left: 0, bottom: lastRow(model), right: 0 }, { bg: color, bold: true });
+@@ -35,7 +35,7 @@ export const TABLE_PRESETS: readonly TablePreset[] = [
+ 	},
+ 	{
+ 		id: "striped-rows",
+-		title: "Striped rows",
++		title: "隔行底色",
+ 		// Every second row below the header gets the color, the others none.
+ 		apply: (model, color) => {
+ 			if (model.colCount === 0) return;
+@@ -50,6 +50,7 @@ export const TABLE_PRESETS: readonly TablePreset[] = [
+ ];
+ 
+ export interface PresetPickerOptions {
++	presets?: readonly TablePreset[];
+ 	/** Colors to offer for each preset; pastel fills by default. */
+ 	swatches?: readonly Swatch[];
+ 	/** Called with the chosen preset and color. */
+@@ -64,13 +65,13 @@ export function buildPresetPicker(container: HTMLElement, options: PresetPickerO
+ 	const swatches = options.swatches ?? BACKGROUND_SWATCHES;
+ 	const root = container.createDiv({ cls: "dream-table-preset-picker" });
+ 
+-	for (const preset of TABLE_PRESETS) {
++	for (const preset of options.presets ?? TABLE_PRESETS) {
+ 		const section = root.createDiv({ cls: "dream-table-preset" });
+ 		section.createDiv({ cls: "dream-table-preset-title", text: preset.title });
+ 
+ 		const grid = section.createDiv({ cls: "dream-table-swatches" });
+ 		for (const swatch of swatches) {
+-			const label = `${preset.title}: ${swatch.label}`;
++			const label = `${preset.title} · ${swatch.label}`;
+ 			const button = grid.createEl("button", {
+ 				cls: "dream-table-swatch",
+ 				type: "button",
+@@ -83,11 +84,11 @@ export function buildPresetPicker(container: HTMLElement, options: PresetPickerO
+ 
+ 		const custom = section.createEl("label", {
+ 			cls: "dream-table-custom-color dream-table-preset-custom",
+-			text: "Custom: ",
++			text: "自定义 ",
+ 		});
+ 		const input = custom.createEl("input", {
+ 			type: "color",
+-			attr: { "aria-label": `${preset.title}: custom color` },
++			attr: { "aria-label": `${preset.title}的自定义颜色` },
+ 		});
+ 		input.addEventListener("change", () => options.onPick(preset, input.value));
+ 	}
+diff --git a/src/editor/resize.ts b/src/editor/resize.ts
+index a6ebc0f..af375ff 100644
+--- a/src/editor/resize.ts
++++ b/src/editor/resize.ts
+@@ -1,10 +1,33 @@
+-import { DEFAULT_COLUMN_WIDTH } from "../render/renderTable";
++import { applyColumnWidths, DEFAULT_COLUMN_WIDTH } from "../render/renderTable";
+ import type { ColumnWidth } from "../model/types";
+ 
+ /** How close (px) to a cell border the pointer must be to grab it. */
+ export const RESIZE_GRAB_PX = 5;
+ /** Narrowest width (px) a column can be dragged to. */
+ export const MIN_DRAG_WIDTH = 40;
++const MAX_FIT_WIDTH = 410;
++const MIN_FIT_WIDTH = 100;
++
++/** Uses the browser's intrinsic widths, including formatted text and images. */
++export function fitColumnWidths(table: HTMLTableElement, current: readonly ColumnWidth[]): number[] {
++	const wrapper = table.parentElement;
++	const scrollLeft = wrapper?.scrollLeft ?? 0;
++	const scrollTop = wrapper?.scrollTop ?? 0;
++	const maxWidth = table.style.maxWidth;
++	try {
++		applyColumnWidths(table, current.map(() => null));
++		table.style.width = "max-content";
++		table.style.maxWidth = "none";
++		return measureColumnWidths(table, current.length).map(width => Math.min(MAX_FIT_WIDTH, Math.max(MIN_FIT_WIDTH, width)));
++	} finally {
++		applyColumnWidths(table, current);
++		table.style.maxWidth = maxWidth;
++		if (wrapper) {
++			wrapper.scrollLeft = scrollLeft;
++			wrapper.scrollTop = scrollTop;
++		}
++	}
++}
+ 
+ /**
+  * Column whose right border is under the pointer, or null. A cell's right
+diff --git a/src/editor/sizePicker.ts b/src/editor/sizePicker.ts
+index 67bc62d..6cfc895 100644
+--- a/src/editor/sizePicker.ts
++++ b/src/editor/sizePicker.ts
+@@ -3,17 +3,17 @@ import { MAX_TABLE_SIZE, MIN_TABLE_SIZE } from "../model/types";
+ import { buildValuePicker, type ValuePreset } from "./valuePicker";
+ 
+ export const HEIGHT_PRESETS: readonly ValuePreset[] = [
+-	{ label: "Small", value: 300 },
+-	{ label: "Medium", value: 400 },
+-	{ label: "Large", value: 600 },
+-	{ label: "Extra large", value: 800 },
++	{ label: "小", value: 300 },
++	{ label: "中", value: 400 },
++	{ label: "大", value: 600 },
++	{ label: "特大", value: 800 },
+ ];
+ 
+ export const WIDTH_PRESETS: readonly ValuePreset[] = [
+-	{ label: "Small", value: 400 },
+-	{ label: "Medium", value: 600 },
+-	{ label: "Large", value: 800 },
+-	{ label: "Extra large", value: 1000 },
++	{ label: "小", value: 400 },
++	{ label: "中", value: 600 },
++	{ label: "大", value: 800 },
++	{ label: "特大", value: 1000 },
+ ];
+ 
+ export interface SizePickerOptions {
+diff --git a/src/editor/toolIcons.ts b/src/editor/toolIcons.ts
+new file mode 100644
+index 0000000..a2c2ef3
+--- /dev/null
++++ b/src/editor/toolIcons.ts
+@@ -0,0 +1,32 @@
++const glyphs = {
++	"header-row": "<path d=\"M4 5h16v4.7H4z\" fill=\"currentColor\" fill-opacity=\".28\" stroke=\"none\"/><rect x=\"3.5\" y=\"4.5\" width=\"17\" height=\"15\" rx=\"1.5\"/><path d=\"M3.5 9.5h17M3.5 14.5h17M9.2 4.5v15m5.6-15v15\"/>",
++	"header-column": "<path d=\"M4 5h5.2v14H4z\" fill=\"currentColor\" fill-opacity=\".28\" stroke=\"none\"/><rect x=\"3.5\" y=\"4.5\" width=\"17\" height=\"15\" rx=\"1.5\"/><path d=\"M3.5 9.5h17M3.5 14.5h17M9.2 4.5v15m5.6-15v15\"/>",
++	"equal-width": "<rect x=\"3.5\" y=\"4.5\" width=\"17\" height=\"10\" rx=\"1.5\"/><path d=\"M9.2 4.5v10m5.6-10v10M9 17.5h6M9 20.5h6\"/>",
++	"fit-width": "<path d=\"M3.5 5v14m17-14v14M6.5 12h11M9.5 9l-3 3 3 3m5-6 3 3-3 3\"/>",
++	"horizontal-left": "<path d=\"M4 5.5h16M4 10h10M4 14.5h16M4 19h10\"/>",
++	"horizontal-center": "<path d=\"M4 5.5h16M7 10h10M4 14.5h16M7 19h10\"/>",
++	"horizontal-right": "<path d=\"M4 5.5h16M10 10h10M4 14.5h16M10 19h10\"/>",
++	"vertical-top": "<path d=\"M4 5h16M12 20V9m-4 4 4-4 4 4\"/>",
++	"vertical-middle": "<path d=\"M4 12h16M12 3v6m-2.5-2.5L12 9l2.5-2.5M12 21v-6m-2.5 2.5L12 15l2.5 2.5\"/>",
++	"vertical-bottom": "<path d=\"M4 19h16M12 4v11m-4-4 4 4 4-4\"/>",
++	"bold": "<path d=\"M7 5h5.7a3.5 3.5 0 0 1 0 7H7zm0 7h6.7a3.5 3.5 0 0 1 0 7H7z\" stroke-width=\"2.2\"/>",
++	"italic": "<path d=\"M9.5 5.2h8m-4 0-4 13.6m-4 0h8\"/>",
++	"strike": "<path d=\"M7.5 9a4.5 4.5 0 0 1 5-4c2.3 0 4 .8 5 2m-11 10c1.1 1.3 2.9 2 5 2 2.8 0 5-1.1 5-3.4 0-1.8-1.7-2.7-4.5-3.6M4 12h16\"/>",
++	"underline": "<path d=\"M6.7 5.2v7a5.3 5.3 0 0 0 10.6 0v-7M5.4 20h13.2\"/>",
++	"letter-a": "<path d=\"M5.8 18.5 12 5.5l6.2 13m-10-4.8h7.6\"/>",
++	"text-color": "<path d=\"M6 16.5 12 4l6 12.5M8.1 12h7.8M4.6 20h14.8\"/>",
++	"cell-fill": "<path d=\"m4.5 12 6.8-6.8 7.1 7.1-5.7 5.7a1.6 1.6 0 0 1-2.3 0L4.5 12zM4.5 12h13.6M8.8 3l3.9 3.9\"/><path d=\"M20 14.7c-.7.9-1.7 2.1-1.7 3.1a1.7 1.7 0 0 0 3.4 0c0-1-1-2.2-1.7-3.1z\" fill=\"currentColor\" fill-opacity=\".28\"/><path d=\"M4 21h12\"/>",
++	"clear-color": "<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"m6.3 17.7 11.4-11.4\"/>",
++	"chevron": "<path d=\"m5 9 7 7 7-7\" stroke-width=\"2.6\"/>",
++} as const;
++
++export type ToolIcon = keyof typeof glyphs;
++
++export function toolIcon(doc: Document, name: ToolIcon): SVGSVGElement {
++	const icon = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
++	icon.setAttribute("viewBox", "0 0 24 24");
++	icon.setAttribute("class", name === "chevron" ? "dream-table-chevron" : "dream-table-tool-icon");
++	icon.setAttribute("aria-hidden", "true");
++	icon.innerHTML = glyphs[name];
++	return icon;
++}
+diff --git a/src/editor/valuePicker.ts b/src/editor/valuePicker.ts
+index d2db3e5..a6fd2a2 100644
+--- a/src/editor/valuePicker.ts
++++ b/src/editor/valuePicker.ts
+@@ -44,7 +44,7 @@ export function buildValuePicker(container: HTMLElement, options: ValuePickerOpt
+ 	reset.addEventListener("click", () => options.onPick(null));
+ 
+ 	const custom = footer.createEl("label", { cls: `dream-table-value-custom ${prefix}-custom` });
+-	custom.append("Custom: ");
++	custom.append("自定义 ");
+ 	const input = custom.createEl("input", {
+ 		type: "number",
+ 		placeholder: options.unit,
+@@ -53,7 +53,7 @@ export function buildValuePicker(container: HTMLElement, options: ValuePickerOpt
+ 	if (options.current !== null) input.value = String(options.current);
+ 	if (options.unit) custom.append(` ${options.unit} `);
+ 
+-	const apply = custom.createEl("button", { type: "button", text: "Apply" });
++	const apply = custom.createEl("button", { type: "button", text: "应用" });
+ 
+ 	const submit = () => {
+ 		const value = input.value.trim() === "" ? Number.NaN : Number(input.value);
+diff --git a/src/main.ts b/src/main.ts
+index 8f603e4..dee91b3 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -26,21 +26,19 @@ import {
+ import {
+ 	isActionEnabled,
+ 	setBorder,
+-	setColor,
+ 	setFontFamily,
+ 	setFontSize,
+ 	setLineHeight,
+ 	setPadding,
+ 	TABLE_ACTIONS,
+-	type TableAction,
+ } from "./editor/actions";
+ import { buildBorderPicker } from "./editor/borderPicker";
+-import { buildPresetPicker } from "./editor/presetPicker";
++import { buildPresetPicker, TABLE_PRESETS } from "./editor/presetPicker";
+ import { buildLineHeightPicker, buildPaddingPicker } from "./editor/paddingPicker";
+ import { buildMaxHeightPicker, buildMaxWidthPicker } from "./editor/sizePicker";
+ import { buildFontFamilyPicker, buildFontSizePicker } from "./editor/fontPicker";
+-import { BACKGROUND_SWATCHES, buildColorPicker, TEXT_SWATCHES, type Swatch } from "./editor/colorPicker";
+ import { SHORTCUT_KEYS, TableEditor, type EditorState } from "./editor/TableEditor";
++import { TableToolbars, type ToolbarState } from "./editor/TableToolbars";
+ import { HistoryStore, type TableHistory } from "./editor/history";
+ import { serializeTable } from "./model/serialize";
+ import type { TableModel } from "./model/TableModel";
+@@ -57,6 +55,13 @@ import type { EditorView } from "@codemirror/view";
+ /** How long a saved editor state waits for the re-rendered table to pick it up. */
+ const STATE_HANDOFF_MS = 3000;
+ 
++interface TableViewState {
++	editor: EditorState;
++	tools?: ToolbarState;
++}
++
++type TableMutation = (model: TableModel) => Range | Range[] | void;
++
+ export default class DreamTablePlugin extends Plugin {
+ 	/**
+ 	 * Saving rewrites the code block, which makes Obsidian destroy and
+@@ -65,11 +70,13 @@ export default class DreamTablePlugin extends Plugin {
+ 	 * read when the new view takes it, so a cell edit opened in the meantime
+ 	 * carries over too.
+ 	 */
+-	private readonly handoff = new Map<string, { state: () => EditorState; at: number }>();
++	private readonly handoff = new Map<string, { state: () => TableViewState; at: number }>();
+ 	/** Rendered tables, so the note's cursor can hand focus to one. */
+ 	readonly tables = new Set<DreamTableView>();
+ 	/** Undo histories, which outlive the views re-created on every save. */
+ 	readonly histories = new HistoryStore();
++	/** Writes started from a toolbar may outlive the table view that started them. */
++	private readonly toolbarWrites = new WeakMap<TableHistory, Promise<boolean>>();
+ 
+ 	override async onload(): Promise<void> {
+ 		this.registerMarkdownCodeBlockProcessor(CODE_BLOCK_LANGUAGE, (source, el, ctx) => {
+@@ -79,7 +86,7 @@ export default class DreamTablePlugin extends Plugin {
+ 
+ 		this.addCommand({
+ 			id: "insert-table",
+-			name: "Insert table",
++			name: "插入表格",
+ 			editorCallback: (editor) => {
+ 				new InsertTableModal(this.app, (rows, cols) => {
+ 					const cursor = editor.getCursor();
+@@ -92,7 +99,7 @@ export default class DreamTablePlugin extends Plugin {
+ 
+ 		this.addCommand({
+ 			id: "convert-markdown-table",
+-			name: "Convert Markdown table",
++			name: "转换 Markdown 表格",
+ 			editorCheckCallback: (checking, editor) => {
+ 				if (checking) return this.markdownTableAtCursor(editor) !== null;
+ 				this.convertTableAtCursor(editor);
+@@ -104,7 +111,7 @@ export default class DreamTablePlugin extends Plugin {
+ 				if (!this.markdownTableAtCursor(editor)) return;
+ 				menu.addItem((item) =>
+ 					item
+-						.setTitle("Convert to Dream Table")
++						.setTitle("转换为 Dream Table")
+ 						.setIcon("table")
+ 						.onClick(() => this.convertTableAtCursor(editor)),
+ 				);
+@@ -144,16 +151,27 @@ export default class DreamTablePlugin extends Plugin {
+ 		return false;
+ 	}
+ 
+-	parkState(key: string, state: () => EditorState): void {
++	parkState(key: string, state: () => TableViewState): void {
+ 		this.handoff.set(key, { state, at: Date.now() });
+ 	}
+ 
+-	takeState(key: string): EditorState | undefined {
++	takeState(key: string): TableViewState | undefined {
+ 		const entry = this.handoff.get(key);
+ 		this.handoff.delete(key);
+ 		return entry && Date.now() - entry.at < STATE_HANDOFF_MS ? entry.state() : undefined;
+ 	}
+ 
++	queueToolbarWrite(history: TableHistory, apply: () => Promise<boolean>): Promise<boolean> {
++		const pending = this.toolbarWrites.get(history);
++		const write = pending ? pending.then(apply, apply) : apply();
++		this.toolbarWrites.set(history, write);
++		const release = () => {
++			if (this.toolbarWrites.get(history) === write) this.toolbarWrites.delete(history);
++		};
++		void write.then(release, release);
++		return write;
++	}
++
+ 	/** The editor of `sourcePath` in Live Preview or source mode, if one is open. */
+ 	findSourceView(sourcePath: string): MarkdownView | undefined {
+ 		return this.app.workspace
+@@ -222,6 +240,7 @@ export default class DreamTablePlugin extends Plugin {
+  */
+ class DreamTableView extends MarkdownRenderChild {
+ 	private editor: TableEditor | null = null;
++	private tools: TableToolbars | null = null;
+ 	private location: BlockLocation | null = null;
+ 	/**
+ 	 * Active while the table has focus. Obsidian handles hotkeys before the
+@@ -232,6 +251,7 @@ class DreamTableView extends MarkdownRenderChild {
+ 	private scopePushed = false;
+ 	/** The editor's state when this view was unloaded, for a late handoff. */
+ 	private lastState: EditorState | null = null;
++	private lastTools: ToolbarState | undefined;
+ 	private history: TableHistory | null = null;
+ 
+ 	constructor(
+@@ -319,19 +339,21 @@ class DreamTableView extends MarkdownRenderChild {
+ 
+ 		this.location = { lineStart: info.lineStart, lineEnd: info.lineEnd };
+ 		this.history = this.plugin.histories.find(this.ctx.sourcePath, this.source, info.lineStart);
++		const initial = this.plugin.takeState(this.stateKey());
+ 		this.editor = new TableEditor(this.containerEl, result.model, {
+ 			renderMarkdown,
+ 			history: this.history.history,
+-			initialState: this.plugin.takeState(this.stateKey()),
++			initialState: initial?.editor,
+ 			onChange: (model, state) => this.save(model, state),
++			onSelectionChange: () => this.tools?.refresh(),
+ 			onContextMenu: (evt, ranges) => this.showMenu(evt, ranges),
+-			onError: (error) => new Notice(`Dream Table: ${error instanceof Error ? error.message : String(error)}`),
++			onError: (error) => new Notice(`Dream Table 操作失败。${error instanceof Error ? error.message : String(error)}`),
+ 			onFocusChange: (focused) => this.setScopeActive(focused),
+ 			onInsertFiles: (files) => this.saveImages(files),
+-			// The context menu and the dialogs it opens act on the selection.
+-			keepsSelection: (target) => target.closest(".menu, .modal-container") !== null,
++			keepsSelection: (target) => this.tools?.contains(target) === true || target.closest(".menu, .modal-container") !== null,
+ 			onExit: (side) => this.moveCursorOut(side),
+ 		});
++		this.tools = new TableToolbars(this.editor, (mutate) => this.applyFromToolbar(mutate), initial?.tools);
+ 		void this.editor.render().then(() => this.markEmbedBlock());
+ 	}
+ 
+@@ -347,6 +369,9 @@ class DreamTableView extends MarkdownRenderChild {
+ 	override onunload(): void {
+ 		this.plugin.tables.delete(this);
+ 		this.lastState = this.editor?.state ?? this.lastState;
++		this.lastTools = this.tools?.state ?? this.lastTools;
++		this.tools?.destroy();
++		this.tools = null;
+ 		this.editor?.destroy();
+ 		this.editor = null;
+ 		this.setScopeActive(false);
+@@ -418,11 +443,33 @@ class DreamTableView extends MarkdownRenderChild {
+ 		if (scroller && top !== null) holdScrollPosition(scroller, top);
+ 	}
+ 
+-	private applyKeepingScroll(top: number | null, mutate: (model: TableModel) => Range | Range[] | void): Promise<boolean> {
++	private applyKeepingScroll(top: number | null, mutate: TableMutation): Promise<boolean> {
+ 		this.holdScroll(top);
+ 		return this.editor ? this.editor.applyChange(mutate) : Promise.resolve(false);
+ 	}
+ 
++	private applyFromToolbar(mutate: TableMutation): void {
++		const history = this.history;
++		if (!history) return;
++		const pane = this.containerEl.closest(".workspace-leaf");
++		const top = this.currentScrollTop();
++		void this.plugin.queueToolbarWrite(history, async () => {
++			// Between source edits the replacement table may still be mounting.
++			for (let attempt = 0; attempt < 5; attempt++) {
++				const live = this.editor && this.containerEl.isConnected ? this : Array.from(this.plugin.tables).find(view =>
++					view.history === history && view.editor && view.containerEl.isConnected &&
++					view.containerEl.closest(".workspace-leaf") === pane,
++				);
++				if (live?.editor) {
++					live.holdScroll(top);
++					return live.editor.applyToolbarChange(mutate);
++				}
++				await new Promise(resolve => setTimeout(resolve, 25));
++			}
++			return false;
++		}).catch(error => new Notice(`Dream Table 操作失败。${error instanceof Error ? error.message : String(error)}`));
++	}
++
+ 	private setScopeActive(active: boolean): void {
+ 		if (active === this.scopePushed) return;
+ 		this.scopePushed = active;
+@@ -446,7 +493,7 @@ class DreamTableView extends MarkdownRenderChild {
+ 			this.plugin.parkState(this.stateKey(), () => this.handOff(state));
+ 		});
+ 		if (!written) {
+-			new Notice("Dream Table: this table was changed elsewhere. Close and reopen the note, then try again.");
++			new Notice("这张 Dream Table 表格已在别处修改。请重新打开笔记后再试。");
+ 			return false;
+ 		}
+ 		// Obsidian re-renders shortly; until then, further edits must match what we just wrote.
+@@ -462,11 +509,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 	 * The state for the re-created table: `saved` (as of the save), unless a
+ 	 * cell edit has been opened since, which then moves to the new table.
+ 	 */
+-	private handOff(saved: EditorState): EditorState {
++	private handOff(saved: EditorState): TableViewState {
+ 		const live = this.editor?.isEditing ? this.editor.state : this.lastState;
+-		if (!live?.editing) return saved;
+-		this.editor?.dropEdit();
+-		return live;
++		if (live?.editing) this.editor?.dropEdit();
++		return { editor: live?.editing ? live : saved, tools: this.tools?.state ?? this.lastTools };
+ 	}
+ 
+ 	/** `ranges` are the selected ranges; cell settings apply to all, and show the first one's. */
+@@ -478,28 +524,56 @@ class DreamTableView extends MarkdownRenderChild {
+ 		// Captured now: closing the menu or a dialog can refocus the note
+ 		// editor, which scrolls to its cursor before the change is saved.
+ 		const scrollTop = this.currentScrollTop();
+-		const menu = new Menu();
++		const menu = new Menu().setUseNativeMenu(false);
++		const addActions = (ids: readonly string[], enabledOnly = false): boolean => {
++			let added = false;
++			for (const id of ids) {
++				const action = TABLE_ACTIONS.find(action => action.id === id);
++				if (!action) continue;
++				const enabled = isActionEnabled(action, model, ranges);
++				if (enabledOnly && !enabled) continue;
++				menu.addItem((item) => {
++					item
++						.setTitle(action.title)
++						.setIcon(action.icon)
++						.setDisabled(!enabled)
++						.onClick(() => {
++							this.holdScroll(scrollTop);
++							void editor.runAction(action.id);
++						});
++					if (action.isChecked?.(model, range)) item.setChecked(true);
++				});
++				added = true;
++			}
++			return added;
++		};
+ 
+-		let lastSection: TableAction["section"] | null = null;
+-		for (const action of TABLE_ACTIONS) {
+-			if (lastSection && action.section !== lastSection) menu.addSeparator();
+-			lastSection = action.section;
+-			menu.addItem((item) => {
+-				item
+-					.setTitle(action.title)
+-					.setIcon(action.icon)
+-					.setDisabled(!isActionEnabled(action, model, ranges))
+-					.onClick(() => {
+-						this.holdScroll(scrollTop);
+-						void editor.runAction(action.id);
+-					});
+-				if (action.isChecked?.(model, range)) item.setChecked(true);
+-			});
++		if (evt.altKey) {
++			this.fillAdvancedMenu(menu, editor, range, ranges, scrollTop, addActions);
++		} else {
++			if (addActions(["merge", "unmerge"], true)) menu.addSeparator();
++			addActions([
++				"insert-row-above", "insert-row-below",
++				"insert-column-left", "insert-column-right",
++				"delete-rows", "delete-columns",
++			]);
+ 		}
++		menu.showAtMouseEvent(evt);
++	}
+ 
++	private fillAdvancedMenu(
++		menu: Menu, editor: TableEditor, range: Range, ranges: Range[], scrollTop: number | null,
++		addActions: (ids: readonly string[]) => void,
++	): void {
++		const model = editor.currentModel;
++		addActions(["set-header", "remove-header", "toggle-collapse"]);
++		menu.addSeparator();
++		addActions(["freeze-rows", "freeze-cols", "unfreeze"]);
++		menu.addSeparator();
++		addActions(["clear-content", "subscript", "superscript", "clear-formatting"]);
+ 		menu.addItem((item) =>
+ 			item
+-				.setTitle("Insert image…")
++				.setTitle("插入图片…")
+ 				.setIcon("image-plus")
+ 				.onClick(() => {
+ 					new ImageSuggestModal(this.plugin.app, (file) => {
+@@ -532,21 +606,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 			});
+ 
+ 		menu.addSeparator();
+-		const colorItem = (title: string, icon: string, key: "bg" | "fg", swatches: readonly Swatch[]) =>
+-			pickerItem(title, icon, (el, close) =>
+-				buildColorPicker(el, {
+-					swatches,
+-					current: style[key],
+-					onPick: (color) => {
+-						close();
+-						applyEach((m, r) => setColor(m, r, key, color));
+-					},
+-				}),
+-			);
+-		colorItem("Background color…", "paint-bucket", "bg", BACKGROUND_SWATCHES);
+-		colorItem("Text color…", "palette", "fg", TEXT_SWATCHES);
+-		pickerItem("Table style…", "paintbrush", (el, close) =>
++		const striped = TABLE_PRESETS.find(preset => preset.id === "striped-rows")!;
++		pickerItem("隔行底色…", "paintbrush", (el, close) =>
+ 			buildPresetPicker(el, {
++				presets: [striped],
+ 				onPick: (preset, color) => {
+ 					close();
+ 					apply((m) => preset.apply(m, color));
+@@ -556,54 +619,54 @@ class DreamTableView extends MarkdownRenderChild {
+ 
+ 		// Cell-level settings, each overriding the table-level one below.
+ 		menu.addSeparator();
+-		pickerItem("Cell font…", "type", (el, close) =>
++		pickerItem("单元格字体…", "type", (el, close) =>
+ 			buildFontFamilyPicker(el, {
+ 				current: style.fontFamily ?? null,
+-				resetLabel: "Use table font",
++				resetLabel: "使用表格字体",
+ 				onPick: (fontFamily) => {
+ 					close();
+ 					applyEach((m, r) => setFontFamily(m, r, fontFamily));
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Cell font size…", "a-large-small", (el, close) =>
++		pickerItem("单元格字号…", "a-large-small", (el, close) =>
+ 			buildFontSizePicker(el, {
+ 				current: style.fontSize ?? null,
+-				resetLabel: "Use table font size",
++				resetLabel: "使用表格字号",
+ 				onPick: (fontSize) => {
+ 					close();
+ 					applyEach((m, r) => setFontSize(m, r, fontSize));
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Cell padding…", "square-dashed", (el, close) =>
++		pickerItem("单元格内边距…", "square-dashed", (el, close) =>
+ 			buildPaddingPicker(el, {
+ 				current: style.padding ?? null,
+-				resetLabel: "Use table padding",
++				resetLabel: "使用表格内边距",
+ 				onPick: (padding) => {
+ 					close();
+ 					applyEach((m, r) => setPadding(m, r, padding));
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Cell line height…", "baseline", (el, close) =>
++		pickerItem("单元格行高…", "baseline", (el, close) =>
+ 			buildLineHeightPicker(el, {
+ 				current: style.lineHeight ?? null,
+-				resetLabel: "Use table line height",
++				resetLabel: "使用表格行高",
+ 				onPick: (lineHeight) => {
+ 					close();
+ 					applyEach((m, r) => setLineHeight(m, r, lineHeight));
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Cell border…", "square", (el, close) =>
++		pickerItem("单元格边框…", "square", (el, close) =>
+ 			buildBorderPicker(el, {
+ 				current: {
+ 					color: style.borderColor ?? null,
+ 					width: style.borderWidth ?? null,
+ 					style: style.borderStyle ?? null,
+ 				},
+-				resetLabel: "Use table border",
++				resetLabel: "使用表格边框",
+ 				onApply: (choice) => {
+ 					close();
+ 					applyEach((m, r) => setBorder(m, r, choice));
+@@ -612,10 +675,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 		);
+ 
+ 		menu.addSeparator();
+-		pickerItem("Table font…", "type", (el, close) =>
++		pickerItem("表格字体…", "type", (el, close) =>
+ 			buildFontFamilyPicker(el, {
+ 				current: model.tableFontFamily,
+-				resetLabel: "Theme default",
++				resetLabel: "主题默认",
+ 				onPick: (fontFamily) => {
+ 					close();
+ 					apply((m) => {
+@@ -624,10 +687,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Table font size…", "a-large-small", (el, close) =>
++		pickerItem("表格字号…", "a-large-small", (el, close) =>
+ 			buildFontSizePicker(el, {
+ 				current: model.tableFontSize,
+-				resetLabel: "Theme default",
++				resetLabel: "主题默认",
+ 				onPick: (fontSize) => {
+ 					close();
+ 					apply((m) => {
+@@ -636,10 +699,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Table padding…", "table", (el, close) =>
++		pickerItem("表格内边距…", "table", (el, close) =>
+ 			buildPaddingPicker(el, {
+ 				current: model.tablePadding,
+-				resetLabel: "Theme default",
++				resetLabel: "主题默认",
+ 				onPick: (padding) => {
+ 					close();
+ 					apply((m) => {
+@@ -648,10 +711,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Table line height…", "text", (el, close) =>
++		pickerItem("表格行高…", "text", (el, close) =>
+ 			buildLineHeightPicker(el, {
+ 				current: model.tableLineHeight,
+-				resetLabel: "Theme default",
++				resetLabel: "主题默认",
+ 				onPick: (lineHeight) => {
+ 					close();
+ 					apply((m) => {
+@@ -660,21 +723,21 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Table border…", "table-2", (el, close) => {
++		pickerItem("表格边框…", "table-2", (el, close) => {
+ 			const border = model.tableBorder;
+ 			buildBorderPicker(el, {
+ 				current: { color: border.color ?? null, width: border.width ?? null, style: border.style ?? null },
+-				resetLabel: "Theme default",
++				resetLabel: "主题默认",
+ 				onApply: (choice) => {
+ 					close();
+ 					apply((m) => m.updateTableBorder(choice));
+ 				},
+ 			});
+ 		});
+-		pickerItem("Table height…", "move-vertical", (el, close) =>
++		pickerItem("表格最大高度…", "move-vertical", (el, close) =>
+ 			buildMaxHeightPicker(el, {
+ 				current: model.maxHeight,
+-				resetLabel: "Automatic",
++				resetLabel: "自动",
+ 				onPick: (height) => {
+ 					close();
+ 					apply((m) => {
+@@ -683,10 +746,10 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-		pickerItem("Table width…", "move-horizontal", (el, close) =>
++		pickerItem("表格最大宽度…", "move-horizontal", (el, close) =>
+ 			buildMaxWidthPicker(el, {
+ 				current: model.maxWidth,
+-				resetLabel: "Automatic",
++				resetLabel: "自动",
+ 				onPick: (width) => {
+ 					close();
+ 					apply((m) => {
+@@ -695,8 +758,6 @@ class DreamTableView extends MarkdownRenderChild {
+ 				},
+ 			}),
+ 		);
+-
+-		menu.showAtMouseEvent(evt);
+ 	}
+ }
+ 
+@@ -707,7 +768,7 @@ class ImageSuggestModal extends FuzzySuggestModal<TFile> {
+ 		private readonly onChoose: (file: TFile) => void,
+ 	) {
+ 		super(app);
+-		this.setPlaceholder("Find an image to insert…");
++		this.setPlaceholder("搜索要插入的图片…");
+ 	}
+ 
+ 	override getItems(): TFile[] {
+@@ -733,7 +794,7 @@ class InsertTableModal extends Modal {
+ 	}
+ 
+ 	override onOpen(): void {
+-		this.titleEl.setText("Insert table");
++		this.titleEl.setText("插入表格");
+ 		const form = this.contentEl.createEl("form", { cls: "dream-table-insert-form" });
+ 		const field = (label: string) => {
+ 			const wrapper = form.createEl("label", { cls: "dream-table-insert-field", text: label });
+@@ -743,10 +804,10 @@ class InsertTableModal extends Modal {
+ 				attr: { min: "1", max: String(MAX_INSERT_SIZE), step: "1" },
+ 			});
+ 		};
+-		const rows = field("Rows");
++		const rows = field("行数");
+ 		form.createSpan({ cls: "dream-table-insert-times", text: "×" });
+-		const cols = field("Columns");
+-		form.createEl("button", { type: "submit", text: "Insert", cls: "mod-cta" });
++		const cols = field("列数");
++		form.createEl("button", { type: "submit", text: "插入", cls: "mod-cta" });
+ 
+ 		form.addEventListener("submit", (evt) => {
+ 			evt.preventDefault();
+diff --git a/src/model/TableModel.ts b/src/model/TableModel.ts
+index f0b81bf..7d7485c 100644
+--- a/src/model/TableModel.ts
++++ b/src/model/TableModel.ts
+@@ -69,6 +69,8 @@ export class TableModel {
+ 	private defaultFontSize: number | null;
+ 	private defaultFontFamily: string | null;
+ 	private header: number;
++	highlightHeaderRow: boolean;
++	highlightHeaderColumn: boolean;
+ 	private isCollapsed: boolean;
+ 	private frozenRows: number;
+ 	private frozenCols: number;
+@@ -89,6 +91,8 @@ export class TableModel {
+ 		this.defaultFontSize = table.fontSize;
+ 		this.defaultFontFamily = table.fontFamily;
+ 		this.header = table.header;
++		this.highlightHeaderRow = table.highlightHeaderRow;
++		this.highlightHeaderColumn = table.highlightHeaderColumn;
+ 		this.isCollapsed = table.collapsed;
+ 		this.frozenRows = table.freezeRows;
+ 		this.frozenCols = table.freezeCols;
+@@ -120,6 +124,8 @@ export class TableModel {
+ 			fontSize: null,
+ 			fontFamily: null,
+ 			header: 0,
++			highlightHeaderRow: false,
++			highlightHeaderColumn: false,
+ 			collapsed: false,
+ 			freezeRows: 0,
+ 			freezeCols: 0,
+@@ -140,6 +146,8 @@ export class TableModel {
+ 			fontSize: this.defaultFontSize,
+ 			fontFamily: this.defaultFontFamily,
+ 			header: this.header,
++			highlightHeaderRow: this.highlightHeaderRow,
++			highlightHeaderColumn: this.highlightHeaderColumn,
+ 			collapsed: this.isCollapsed,
+ 			freezeRows: this.frozenRows,
+ 			freezeCols: this.frozenCols,
+@@ -174,6 +182,8 @@ export class TableModel {
+ 		if (this.defaultFontSize !== null) data.fontSize = this.defaultFontSize;
+ 		if (this.defaultFontFamily !== null) data.fontFamily = this.defaultFontFamily;
+ 		if (this.header > 0) data.header = this.header;
++		if (this.highlightHeaderRow) data.highlightHeaderRow = true;
++		if (this.highlightHeaderColumn) data.highlightHeaderColumn = true;
+ 		if (this.isCollapsed) data.collapsed = true;
+ 		if (this.frozenRows > 0) data.freezeRows = this.frozenRows;
+ 		if (this.frozenCols > 0) data.freezeCols = this.frozenCols;
+@@ -203,7 +213,7 @@ export class TableModel {
+ 		if (this.isCovered(row, col)) {
+ 			const merge = this.getMergeAt(row, col)!;
+ 			throw new Error(
+-				`Cell is hidden by merge ${formatRange(merge)}; write to its top-left cell instead.`,
++				`该单元格被合并范围 ${formatRange(merge)} 覆盖。请编辑该范围左上角的单元格。`,
+ 			);
+ 		}
+ 		this.rows[row]![col] = value;
+@@ -252,17 +262,17 @@ export class TableModel {
+ 	merge(range: Range): void {
+ 		this.assertRange(range);
+ 		if (isSingleCell(range)) {
+-			throw new Error("Cannot merge a single cell.");
++			throw new Error("合并需要至少两个单元格。");
+ 		}
+ 		if (mergeCrossesHeader(range, this.header)) {
+-			throw new Error(`Cannot merge across the end of the header (row ${this.header}).`);
++			throw new Error(`合并范围不能跨过表头的最后一行（第 ${this.header} 行）。`);
+ 		}
+ 		const partial = this.mergeList.find(
+ 			(m) => rangesIntersect(m, range) && !rangeContainsRange(range, m),
+ 		);
+ 		if (partial) {
+ 			throw new Error(
+-				`Range ${formatRange(range)} partially overlaps merge ${formatRange(partial)}; use expandToMerges() first.`,
++				`选中的范围 ${formatRange(range)} 与合并范围 ${formatRange(partial)} 部分重叠。请选择完整的合并范围。`,
+ 			);
+ 		}
+ 
+@@ -365,7 +375,7 @@ export class TableModel {
+ 		assertIndex(count, this.rowCount, "Header row count");
+ 		const crossing = this.mergeList.find((m) => mergeCrossesHeader(m, count));
+ 		if (crossing) {
+-			throw new Error(`Merge ${formatRange(crossing)} crosses the end of the header; unmerge it first.`);
++			throw new Error(`合并范围 ${formatRange(crossing)} 跨过了表头和正文的分界。请先取消该范围的合并。`);
+ 		}
+ 		this.header = count;
+ 		if (count === 0) this.isCollapsed = false;
+@@ -387,7 +397,7 @@ export class TableModel {
+ 	}
+ 
+ 	set collapsed(collapsed: boolean) {
+-		if (collapsed && this.header === 0) throw new Error("Only a table with a header can be collapsed.");
++		if (collapsed && this.header === 0) throw new Error("请先为表格设置表头，再折叠表格。");
+ 		this.isCollapsed = collapsed;
+ 	}
+ 
+diff --git a/src/model/schema.ts b/src/model/schema.ts
+index 1d6b48c..6ab4e2c 100644
+--- a/src/model/schema.ts
++++ b/src/model/schema.ts
+@@ -45,6 +45,8 @@ export interface ParsedTable {
+ 	fontFamily: string | null;
+ 	/** Number of header rows (0 for none). */
+ 	header: number;
++	highlightHeaderRow: boolean;
++	highlightHeaderColumn: boolean;
+ 	/** Whether the body rows are hidden. */
+ 	collapsed: boolean;
+ 	/** Number of frozen rows at the top (0 for none). */
+@@ -88,6 +90,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
+ 	"fontSize",
+ 	"fontFamily",
+ 	"header",
++	"highlightHeaderRow",
++	"highlightHeaderColumn",
+ 	"collapsed",
+ 	"freezeRows",
+ 	"freezeCols",
+@@ -108,12 +112,12 @@ export function parseTableData(input: unknown): ParseResult {
+ 	const errors: string[] = [];
+ 
+ 	if (!isPlainObject(input)) {
+-		return { ok: false, errors: ["Table must be an object with a `rows` field."] };
++		return { ok: false, errors: ["表格必须是包含 `rows` 字段的对象。"] };
+ 	}
+ 
+ 	for (const key of Object.keys(input)) {
+ 		if (!KNOWN_TOP_LEVEL_KEYS.has(key)) {
+-			errors.push(`Unknown field \`${key}\`.`);
++			errors.push(`无法识别字段 \`${key}\`。`);
+ 		}
+ 	}
+ 
+@@ -153,15 +157,17 @@ export function parseTableData(input: unknown): ParseResult {
+ 	}
+ 
+ 	const header = parseHeader(input.header, rows.length, merges, errors);
++	const highlightHeaderRow = parseHighlight(input.highlightHeaderRow, "highlightHeaderRow", errors);
++	const highlightHeaderColumn = parseHighlight(input.highlightHeaderColumn, "highlightHeaderColumn", errors);
+ 	let collapsed = false;
+ 	if (input.collapsed !== undefined && input.collapsed !== null) {
+-		if (typeof input.collapsed !== "boolean") errors.push("`collapsed` must be true or false.");
+-		else if (input.collapsed && header === 0) errors.push("`collapsed` needs a `header` to collapse from.");
++		if (typeof input.collapsed !== "boolean") errors.push("`collapsed` 必须为 true 或 false。");
++		else if (input.collapsed && header === 0) errors.push("使用 `collapsed` 折叠表格时必须设置 `header`。");
+ 		else collapsed = input.collapsed;
+ 	}
+ 
+-	const freezeRows = parseFreeze(input.freezeRows, "freezeRows", "rows", rows.length, errors);
+-	const freezeCols = parseFreeze(input.freezeCols, "freezeCols", "columns", colCount, errors);
++	const freezeRows = parseFreeze(input.freezeRows, "freezeRows", "行", rows.length, errors);
++	const freezeCols = parseFreeze(input.freezeCols, "freezeCols", "列", colCount, errors);
+ 	const maxHeight = parseTableSize(input.maxHeight, "maxHeight", errors);
+ 	const maxWidth = parseTableSize(input.maxWidth, "maxWidth", errors);
+ 
+@@ -181,6 +187,8 @@ export function parseTableData(input: unknown): ParseResult {
+ 			fontSize,
+ 			fontFamily,
+ 			header,
++			highlightHeaderRow,
++			highlightHeaderColumn,
+ 			collapsed,
+ 			freezeRows,
+ 			freezeCols,
+@@ -190,26 +198,31 @@ export function parseTableData(input: unknown): ParseResult {
+ 	};
+ }
+ 
++function parseHighlight(value: unknown, key: string, errors: string[]): boolean {
++	if (value != null && typeof value !== "boolean") errors.push(key + " 必须为 true 或 false。");
++	return value === true;
++}
++
+ function checkVersion(version: unknown, errors: string[]): void {
+ 	// A missing version is allowed so hand-written tables stay short.
+ 	if (version === undefined) return;
+ 	if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+-		errors.push("`version` must be a positive integer.");
++		errors.push("`version` 必须是正整数。");
+ 	} else if (version > FORMAT_VERSION) {
+ 		errors.push(
+-			`Table uses format version ${version}, but this plugin only supports up to ${FORMAT_VERSION}. Please update the plugin.`,
++			`表格格式版本为 ${version}，超出了插件支持的最高版本 ${FORMAT_VERSION}。请更新插件。`,
+ 		);
+ 	}
+ }
+ 
+ function parseRows(value: unknown, errors: string[]): string[][] {
+ 	if (!Array.isArray(value)) {
+-		errors.push("`rows` must be a list of rows.");
++		errors.push("`rows` 必须是包含各行的列表。");
+ 		return [];
+ 	}
+ 	return value.map((row, r) => {
+ 		if (!Array.isArray(row)) {
+-			errors.push(`rows[${r}] must be a list of cells.`);
++			errors.push(`rows[${r}] 必须是包含各单元格的列表。`);
+ 			return [];
+ 		}
+ 		return row.map((cell, c) => {
+@@ -217,7 +230,7 @@ function parseRows(value: unknown, errors: string[]): string[][] {
+ 			if (cell === null || cell === undefined) return "";
+ 			if (typeof cell === "string") return cell;
+ 			if (typeof cell === "number" || typeof cell === "boolean") return String(cell);
+-			errors.push(`rows[${r}][${c}] must be text, a number, or empty.`);
++			errors.push(`rows[${r}][${c}] 必须是文本、数字、布尔值或空值。`);
+ 			return "";
+ 		});
+ 	});
+@@ -225,13 +238,13 @@ function parseRows(value: unknown, errors: string[]): string[][] {
+ 
+ function parseRangeField(value: unknown, path: string, errors: string[]): Range | null {
+ 	if (typeof value !== "string") {
+-		errors.push(`${path} must be a range like "A1:B2".`);
++		errors.push(`${path} 必须是类似 A1:B2 的单元格范围。`);
+ 		return null;
+ 	}
+ 	try {
+ 		return parseRange(value);
+ 	} catch {
+-		errors.push(`${path} has an invalid range "${value}".`);
++		errors.push(`${path} 中的范围「${value}」无效。`);
+ 		return null;
+ 	}
+ }
+@@ -244,7 +257,7 @@ function parseMerges(
+ ): Range[] {
+ 	if (value === undefined || value === null) return [];
+ 	if (!Array.isArray(value)) {
+-		errors.push("`merges` must be a list of ranges.");
++		errors.push("`merges` 必须是单元格范围列表。");
+ 		return [];
+ 	}
+ 
+@@ -255,16 +268,16 @@ function parseMerges(
+ 		if (!range) return;
+ 
+ 		if (isSingleCell(range)) {
+-			errors.push(`${path} "${item}" must span more than one cell.`);
++			errors.push(`${path} 中的范围「${item}」必须包含至少两个单元格。`);
+ 			return;
+ 		}
+ 		if (range.bottom >= rowCount || range.right >= colCount) {
+-			errors.push(`${path} "${item}" is outside the table.`);
++			errors.push(`${path} 中的范围「${item}」超出了表格。`);
+ 			return;
+ 		}
+ 		const overlap = merges.find((other) => rangesIntersect(other, range));
+ 		if (overlap) {
+-			errors.push(`${path} "${item}" overlaps merge "${formatRange(overlap)}".`);
++			errors.push(`${path} 中的范围「${item}」与合并范围「${formatRange(overlap)}」重叠。`);
+ 			return;
+ 		}
+ 		merges.push(range);
+@@ -275,17 +288,17 @@ function parseMerges(
+ function parseHeader(value: unknown, rowCount: number, merges: Range[], errors: string[]): number {
+ 	if (value === undefined || value === null) return 0;
+ 	if (!Number.isInteger(value) || (value as number) < 0) {
+-		errors.push("`header` must be the number of header rows, e.g. 1.");
++		errors.push("`header` 必须是表头的行数，例如 1。");
+ 		return 0;
+ 	}
+ 	const header = value as number;
+ 	if (header > rowCount) {
+-		errors.push(`\`header\` is ${header} but the table has only ${rowCount} rows.`);
++		errors.push(`\`header\` 的值 ${header} 超过了表格总行数 ${rowCount}。`);
+ 		return 0;
+ 	}
+ 	const crossing = merges.find((m) => mergeCrossesHeader(m, header));
+ 	if (crossing) {
+-		errors.push(`Merge "${formatRange(crossing)}" crosses the end of the header; a merge must be inside or outside it.`);
++		errors.push(`合并范围「${formatRange(crossing)}」跨过了表头和正文的分界。请将范围设在表头或正文内。`);
+ 		return 0;
+ 	}
+ 	return header;
+@@ -294,11 +307,11 @@ function parseHeader(value: unknown, rowCount: number, merges: Range[], errors:
+ function parseFreeze(value: unknown, key: string, what: string, count: number, errors: string[]): number {
+ 	if (value === undefined || value === null) return 0;
+ 	if (!Number.isInteger(value) || (value as number) < 0) {
+-		errors.push(`\`${key}\` must be the number of ${what} to freeze, e.g. 1.`);
++		errors.push(`\`${key}\` 必须是要冻结的${what}数，例如 1。`);
+ 		return 0;
+ 	}
+ 	if ((value as number) > count) {
+-		errors.push(`\`${key}\` is ${value} but the table has only ${count} ${what}.`);
++		errors.push(`\`${key}\` 的值 ${value} 超过了表格的 ${count} ${what}。`);
+ 		return 0;
+ 	}
+ 	return value as number;
+@@ -311,7 +324,7 @@ function parseTableSize(value: unknown, key: string, errors: string[]): number |
+ 	return null;
+ }
+ 
+-const TABLE_SIZE_ERROR = `must be a whole number of pixels from ${MIN_TABLE_SIZE} to ${MAX_TABLE_SIZE}.`;
++const TABLE_SIZE_ERROR = `必须是 ${MIN_TABLE_SIZE} 到 ${MAX_TABLE_SIZE} 像素之间的整数。`;
+ 
+ export function isValidTableSize(value: unknown): value is number {
+ 	return Number.isInteger(value) && (value as number) >= MIN_TABLE_SIZE && (value as number) <= MAX_TABLE_SIZE;
+@@ -326,11 +339,11 @@ function parseWidths(value: unknown, colCount: number, errors: string[]): Column
+ 	const widths: ColumnWidth[] = Array<ColumnWidth>(colCount).fill(null);
+ 	if (value === undefined || value === null) return widths;
+ 	if (!Array.isArray(value)) {
+-		errors.push("`widths` must be a list of column widths.");
++		errors.push("`widths` 必须是列宽列表。");
+ 		return widths;
+ 	}
+ 	if (value.length > colCount) {
+-		errors.push(`\`widths\` has ${value.length} entries but the table has only ${colCount} columns.`);
++		errors.push(`\`widths\` 的 ${value.length} 项列宽超过了表格的 ${colCount} 列。`);
+ 		return widths;
+ 	}
+ 	value.forEach((width, i) => {
+@@ -342,7 +355,7 @@ function parseWidths(value: unknown, colCount: number, errors: string[]): Column
+ 			width > MAX_COLUMN_WIDTH
+ 		) {
+ 			errors.push(
+-				`widths[${i}] must be a number from ${MIN_COLUMN_WIDTH} to ${MAX_COLUMN_WIDTH}, or null for automatic.`,
++				`widths[${i}] 必须是 ${MIN_COLUMN_WIDTH} 到 ${MAX_COLUMN_WIDTH} 之间的数值。使用 null 表示自动调整。`,
+ 			);
+ 			return;
+ 		}
+@@ -354,7 +367,7 @@ function parseWidths(value: unknown, colCount: number, errors: string[]): Column
+ function parseStyles(value: unknown, errors: string[]): StyleRule[] {
+ 	if (value === undefined || value === null) return [];
+ 	if (!Array.isArray(value)) {
+-		errors.push("`styles` must be a list of style rules.");
++		errors.push("`styles` 必须是样式规则列表。");
+ 		return [];
+ 	}
+ 
+@@ -362,7 +375,7 @@ function parseStyles(value: unknown, errors: string[]): StyleRule[] {
+ 	value.forEach((item, i) => {
+ 		const path = `styles[${i}]`;
+ 		if (!isPlainObject(item)) {
+-			errors.push(`${path} must be an object with a \`range\` field.`);
++			errors.push(`${path} 必须是包含 \`range\` 字段的对象。`);
+ 			return;
+ 		}
+ 		const range = parseRangeField(item.range, `${path}.range`, errors);
+@@ -372,7 +385,7 @@ function parseStyles(value: unknown, errors: string[]): StyleRule[] {
+ 		for (const [key, prop] of Object.entries(item)) {
+ 			if (key === "range") continue;
+ 			if (!(STYLE_KEYS as readonly string[]).includes(key)) {
+-				errors.push(`${path} has unknown style \`${key}\`.`);
++				errors.push(`${path} 中的样式 \`${key}\` 无法识别。`);
+ 				valid = false;
+ 				continue;
+ 			}
+@@ -393,7 +406,7 @@ function parseStyles(value: unknown, errors: string[]): StyleRule[] {
+ function parseBorder(value: unknown, errors: string[]): Border {
+ 	if (value === undefined || value === null) return {};
+ 	if (!isPlainObject(value)) {
+-		errors.push('`border` must be an object like { color: "#888888", width: 1, style: "solid" }.');
++		errors.push('`border` 必须是对象，例如 { color: "#888888", width: 1, style: "solid" }。');
+ 		return {};
+ 	}
+ 	const border: Border = {};
+@@ -409,15 +422,15 @@ function parseBorder(value: unknown, errors: string[]): Border {
+ 			if (isBorderStyle(prop)) border.style = prop;
+ 			else errors.push(`border.style ${BORDER_STYLE_ERROR}`);
+ 		} else {
+-			errors.push(`border has unknown field \`${key}\`; use color, width, or style.`);
++			errors.push(`border 中的字段 \`${key}\` 无法识别。请使用 color、width 或 style。`);
+ 		}
+ 	}
+ 	return border;
+ }
+ 
+-const COLOR_ERROR = `must be a color like "#ff0000", "red", or "var(--color-red)".`;
+-const BORDER_WIDTH_ERROR = `must be a whole number of pixels from ${MIN_BORDER_WIDTH} to ${MAX_BORDER_WIDTH}.`;
+-const BORDER_STYLE_ERROR = `must be one of ${BORDER_STYLES.join(", ")}.`;
++const COLOR_ERROR = `必须是颜色值，例如 "#ff0000"、"red" 或 "var(--color-red)"。`;
++const BORDER_WIDTH_ERROR = `必须是 ${MIN_BORDER_WIDTH} 到 ${MAX_BORDER_WIDTH} 像素之间的整数。`;
++const BORDER_STYLE_ERROR = `必须选择以下值之一（${BORDER_STYLES.join("、")}）。`;
+ 
+ export function isValidBorderWidth(value: unknown): value is number {
+ 	return (
+@@ -429,7 +442,7 @@ export function isBorderStyle(value: unknown): value is (typeof BORDER_STYLES)[n
+ 	return (BORDER_STYLES as readonly unknown[]).includes(value);
+ }
+ 
+-const LINE_HEIGHT_ERROR = `must be a number from ${MIN_LINE_HEIGHT} to ${MAX_LINE_HEIGHT}, e.g. 1.5.`;
++const LINE_HEIGHT_ERROR = `必须是 ${MIN_LINE_HEIGHT} 到 ${MAX_LINE_HEIGHT} 之间的数值，例如 1.5。`;
+ 
+ export function isValidLineHeight(value: unknown): value is number {
+ 	return (
+@@ -445,13 +458,13 @@ export function roundLineHeight(value: number): number {
+ 	return Math.round(value * 100) / 100;
+ }
+ 
+-const FONT_SIZE_ERROR = `must be a whole number of pixels from ${MIN_FONT_SIZE} to ${MAX_FONT_SIZE}.`;
++const FONT_SIZE_ERROR = `必须是 ${MIN_FONT_SIZE} 到 ${MAX_FONT_SIZE} 像素之间的整数。`;
+ 
+ export function isValidFontSize(value: unknown): value is number {
+ 	return Number.isInteger(value) && (value as number) >= MIN_FONT_SIZE && (value as number) <= MAX_FONT_SIZE;
+ }
+ 
+-const FONT_FAMILY_ERROR = 'must be a font name or a comma-separated list, e.g. "Georgia, serif" or "var(--font-monospace)".';
++const FONT_FAMILY_ERROR = '必须是字体名称或以逗号分隔的列表，例如 "Georgia, serif" 或 "var(--font-monospace)"。';
+ 
+ /** One entry of a font family list: a quoted or plain name, or a theme variable. */
+ const FONT_NAME_PATTERNS = [/^"[^"\\]+"$/, /^'[^'\\]+'$/, /^[a-z_-][a-z0-9 _-]*$/i, /^var\(--[a-z0-9_-]+\)$/i];
+@@ -473,7 +486,7 @@ function normalizeStyleValue(key: StyleKey, value: unknown): unknown {
+ 	return value;
+ }
+ 
+-const PADDING_ERROR = `must be a whole number of pixels from ${MIN_PADDING} to ${MAX_PADDING}.`;
++const PADDING_ERROR = `必须是 ${MIN_PADDING} 到 ${MAX_PADDING} 像素之间的整数。`;
+ 
+ export function isValidPadding(value: unknown): value is number {
+ 	return Number.isInteger(value) && (value as number) >= MIN_PADDING && (value as number) <= MAX_PADDING;
+@@ -485,6 +498,7 @@ function validateStyleValue(key: StyleKey, value: unknown): string | null {
+ 	switch (key) {
+ 		case "bg":
+ 		case "fg":
++		case "textBg":
+ 		case "borderColor":
+ 			return typeof value === "string" && isValidColor(value) ? null : COLOR_ERROR;
+ 		case "borderWidth":
+@@ -493,15 +507,17 @@ function validateStyleValue(key: StyleKey, value: unknown): string | null {
+ 			return isBorderStyle(value) ? null : BORDER_STYLE_ERROR;
+ 		case "bold":
+ 		case "italic":
+-			return typeof value === "boolean" ? null : "must be true or false.";
++		case "strike":
++		case "underline":
++			return typeof value === "boolean" ? null : "必须为 true 或 false。";
+ 		case "align":
+ 			return ALIGN_VALUES.includes(value as string)
+ 				? null
+-				: `must be one of ${ALIGN_VALUES.join(", ")}.`;
++				: `必须选择以下值之一（${ALIGN_VALUES.join("、")}）。`;
+ 		case "valign":
+ 			return VALIGN_VALUES.includes(value as string)
+ 				? null
+-				: `must be one of ${VALIGN_VALUES.join(", ")}.`;
++				: `必须选择以下值之一（${VALIGN_VALUES.join("、")}）。`;
+ 		case "padding":
+ 			return isValidPadding(value) ? null : PADDING_ERROR;
+ 		case "lineHeight":
+@@ -511,6 +527,6 @@ function validateStyleValue(key: StyleKey, value: unknown): string | null {
+ 		case "fontFamily":
+ 			return isValidFontFamily(value) ? null : FONT_FAMILY_ERROR;
+ 		case "script":
+-			return (SCRIPTS as readonly unknown[]).includes(value) ? null : `must be one of ${SCRIPTS.join(", ")}.`;
++			return (SCRIPTS as readonly unknown[]).includes(value) ? null : `必须选择以下值之一（${SCRIPTS.join("、")}）。`;
+ 	}
+ }
+diff --git a/src/model/serialize.ts b/src/model/serialize.ts
+index f64405f..799c4d1 100644
+--- a/src/model/serialize.ts
++++ b/src/model/serialize.ts
+@@ -15,6 +15,8 @@ export function serializeTable(data: TableData): string {
+ 	if (data.header !== undefined) {
+ 		lines.push(`header: ${data.header}`);
+ 	}
++	if (data.highlightHeaderRow) lines.push("highlightHeaderRow: true");
++	if (data.highlightHeaderColumn) lines.push("highlightHeaderColumn: true");
+ 
+ 	if (data.collapsed) {
+ 		lines.push("collapsed: true");
+diff --git a/src/model/types.ts b/src/model/types.ts
+index a9a4ce3..20cc015 100644
+--- a/src/model/types.ts
++++ b/src/model/types.ts
+@@ -56,8 +56,11 @@ export type VerticalAlign = "top" | "middle" | "bottom";
+ export interface CellStyle {
+ 	bg?: string | null;
+ 	fg?: string | null;
++	textBg?: string | null;
+ 	bold?: boolean | null;
+ 	italic?: boolean | null;
++	strike?: boolean | null;
++	underline?: boolean | null;
+ 	align?: HorizontalAlign | null;
+ 	valign?: VerticalAlign | null;
+ 	/** Space (px) between the cell border and its content, on all sides. */
+@@ -79,8 +82,11 @@ export interface CellStyle {
+ export const STYLE_KEYS = [
+ 	"bg",
+ 	"fg",
++	"textBg",
+ 	"bold",
+ 	"italic",
++	"strike",
++	"underline",
+ 	"align",
+ 	"valign",
+ 	"padding",
+@@ -141,6 +147,8 @@ export interface TableData {
+ 	fontFamily?: string;
+ 	/** Number of rows at the top that form the table header. */
+ 	header?: number;
++	highlightHeaderRow?: boolean;
++	highlightHeaderColumn?: boolean;
+ 	/** Whether the rows below the header are hidden. Needs a header. */
+ 	collapsed?: boolean;
+ 	/** Number of rows at the top that stay in place when the table scrolls. */
+diff --git a/src/render/renderTable.ts b/src/render/renderTable.ts
+index 371fb41..8fd8eca 100644
+--- a/src/render/renderTable.ts
++++ b/src/render/renderTable.ts
+@@ -33,6 +33,7 @@ export async function renderTable(
+ 	container: HTMLElement,
+ 	renderMarkdown: RenderMarkdown,
+ 	onToggleCollapse?: ToggleCollapse,
++	widths: readonly ColumnWidth[] = model.columnWidths,
+ ): Promise<HTMLTableElement> {
+ 	const wrapper = container.createDiv({ cls: `${CLASS_PREFIX}-wrapper` });
+ 	const table = wrapper.createEl("table", { cls: CLASS_PREFIX });
+@@ -40,7 +41,7 @@ export async function renderTable(
+ 	for (let col = 0; col < model.colCount; col++) {
+ 		colgroup.createEl("col", { attr: { "data-col": String(col) } });
+ 	}
+-	applyColumnWidths(table, model.columnWidths);
++	applyColumnWidths(table, widths);
+ 	const header = model.headerRows;
+ 	const thead = header > 0 ? table.createEl("thead") : null;
+ 	const tbody = table.createEl("tbody");
+@@ -70,6 +71,9 @@ export async function renderTable(
+ 			// Padding, line height and font are resolved per cell (own style, else
+ 			// the table default) and set inline, so theme rules cannot override them.
+ 			const style = { ...model.getStyle(row, col) };
++			const highlighted = (model.highlightHeaderRow && row < Math.max(1, header)) ||
++				(model.highlightHeaderColumn && col === 0);
++			if (highlighted && !style.bg) style.bg = "var(--dream-table-header-highlight)";
+ 			const padding = model.getPadding(row, col);
+ 			const lineHeight = model.getLineHeight(row, col);
+ 			const fontSize = model.getFontSize(row, col);
+@@ -88,7 +92,11 @@ export async function renderTable(
+ 			}
+ 
+ 			const content = model.getCell(row, col);
+-			if (content !== "") pending.push(renderMarkdown(preserveBlankLines(content), td));
++			if (content !== "") {
++				pending.push(renderMarkdown(preserveBlankLines(content), td).then(() => {
++					if (style.textBg) highlightText(td);
++				}));
++			}
+ 		}
+ 	}
+ 
+@@ -100,6 +108,23 @@ export async function renderTable(
+ 	return table;
+ }
+ 
++/** A text fill follows each run of text through wrapping, rather than filling the cell. */
++function highlightText(cell: HTMLElement): void {
++	const doc = cell.ownerDocument;
++	const walker = doc.createTreeWalker(cell, 4);
++	const nodes: Text[] = [];
++	while (walker.nextNode()) {
++		const node = walker.currentNode as Text;
++		if (node.data.trim() && !node.parentElement?.closest("script, style, svg")) nodes.push(node);
++	}
++	for (const node of nodes) {
++		const mark = doc.createElement("span");
++		mark.className = "dream-table-text-fill";
++		node.replaceWith(mark);
++		mark.append(node);
++	}
++}
++
+ /**
+  * Frozen cells are `position: sticky`; each needs the offset at which it
+  * stops, which is where it sits in the table. That depends on the rendered
+@@ -153,7 +178,7 @@ function addCollapseButton(cell: HTMLElement, table: HTMLTableElement, onToggle?
+ 	const sync = () => {
+ 		const collapsed = table.classList.contains("is-collapsed");
+ 		button.setAttribute("aria-expanded", String(!collapsed));
+-		button.setAttribute("aria-label", collapsed ? "Expand table" : "Collapse table");
++		button.setAttribute("aria-label", collapsed ? "展开表格" : "折叠表格");
+ 	};
+ 	sync();
+ 	// Keep presses from selecting or editing the cell, or moving the note's cursor.
+@@ -212,9 +237,13 @@ export function applyCellBorder(el: HTMLElement, border: Border): void {
+ export function applyCellStyle(el: HTMLElement, style: ResolvedStyle): void {
+ 	if (style.bg) el.style.backgroundColor = style.bg;
+ 	if (style.fg) el.style.color = style.fg;
++	if (style.textBg) el.style.setProperty("--dream-table-text-fill", style.textBg);
+ 	// Constant looks live in the stylesheet, so a theme or snippet can reach them.
+ 	el.classList.toggle("is-bold", style.bold === true);
+ 	el.classList.toggle("is-italic", style.italic === true);
++	if (style.bold === false) el.classList.add("is-normal-weight");
++	const decoration = [style.strike ? "line-through" : "", style.underline ? "underline" : ""].filter(Boolean);
++	if (decoration.length) el.style.textDecorationLine = decoration.join(" ");
+ 	if (style.align) el.style.textAlign = style.align;
+ 	if (style.valign) el.style.verticalAlign = style.valign;
+ 	if (style.padding !== undefined) el.style.padding = `${style.padding}px`;
+@@ -237,7 +266,7 @@ export function applyCellStyle(el: HTMLElement, style: ResolvedStyle): void {
+ /** Shows parse errors in place of the table. */
+ export function renderErrors(container: HTMLElement, errors: readonly string[]): void {
+ 	const box = container.createDiv({ cls: `${CLASS_PREFIX}-error` });
+-	box.createEl("strong", { text: "Dream Table: cannot render this table" });
++	box.createEl("strong", { text: "Dream Table 无法显示这张表格" });
+ 	const list = box.createEl("ul");
+ 	for (const error of errors) list.createEl("li", { text: error });
+ }
+diff --git a/styles.css b/styles.css
+index 741fd98..b9c37b3 100644
+--- a/styles.css
++++ b/styles.css
+@@ -22,6 +22,7 @@
+ 
+ .dream-table {
+ 	border-collapse: collapse;
++	--dream-table-header-highlight: rgba(var(--color-green-rgb, 55, 170, 101), 0.17);
+ }
+ 
+ .dream-table td {
+@@ -146,6 +147,16 @@
+ 	font-style: italic;
+ }
+ 
++.dream-table td.is-normal-weight {
++	font-weight: normal;
++}
++
++.dream-table-text-fill {
++	background-color: var(--dream-table-text-fill);
++	box-decoration-break: clone;
++	-webkit-box-decoration-break: clone;
++}
++
+ /* Whole-cell subscript and superscript: smaller text, shifted down or up. */
+ .dream-table td:is(.is-sub, .is-sup) > :not(.dream-table-collapse, .dream-table-input) {
+ 	position: relative;
+@@ -197,8 +208,11 @@
+ 	--dream-table-selected-bg: color-mix(in srgb, var(--interactive-accent) 20%, transparent);
+ }
+ 
+-/* Only a selection of several cells is tinted; a single cell looks as it is. */
+-.dream-table-editor.has-single-selection {
++.dream-table-editor.has-single-selection td.is-selected {
++	--dream-table-selected-bg: color-mix(in srgb, var(--interactive-accent) 11%, transparent);
++}
++
++.dream-table-editor td.is-selected.is-editing {
+ 	--dream-table-selected-bg: transparent;
+ }
+ 
+@@ -218,22 +232,31 @@
+ 
+ .dream-table-input {
+ 	display: block;
++	box-sizing: border-box;
+ 	width: 100%;
+-	min-width: 8em;
+-	min-height: 100%;
++	min-width: 0;
++	min-height: 0;
+ 	resize: none;
+-	overflow: hidden;
++	overflow: auto;
+ 	border: none;
+ 	border-radius: 0;
+ 	margin: 0;
+ 	padding: 0;
+ 	font: inherit;
+ 	color: inherit;
++	text-align: inherit;
+ 	white-space: pre-wrap;
++	overflow-wrap: anywhere;
++	user-select: text;
+ 	background: transparent;
+ 	box-shadow: none;
+ }
+ 
++.dream-table-pending-text {
++	white-space: pre-wrap;
++	overflow-wrap: anywhere;
++}
++
+ /* Obsidian styles focused inputs; the cell already shows that it is being edited. */
+ .dream-table-input:focus,
+ .dream-table-input:focus-visible {
+@@ -246,11 +269,6 @@
+ 	background: transparent;
+ }
+ 
+-/* A fixed column width wins over the textarea's minimum. */
+-.dream-table.has-fixed-widths .dream-table-input {
+-	min-width: 0;
+-}
+-
+ .dream-table-swatches {
+ 	display: grid;
+ 	grid-template-columns: repeat(8, 2em);
+@@ -301,10 +319,193 @@
+ }
+ 
+ /* With fixed widths, long words wrap instead of spilling into the next column. */
++.dream-table.has-fixed-widths {
++	max-width: none;
++}
++
+ .dream-table.has-fixed-widths td {
+ 	overflow-wrap: anywhere;
+ }
+ 
++/* ---------------------------------------------------------- floating tools */
++
++.dream-table-tools {
++	position: fixed;
++	z-index: var(--layer-popover, 35);
++	inset: 0;
++	pointer-events: none;
++	font-family: var(--font-interface);
++	color: var(--text-normal);
++}
++
++.dream-table-tools [hidden] {
++	display: none;
++}
++
++.dream-table-tools-bar,
++.dream-table-tools-panel {
++	position: absolute;
++	max-width: calc(100vw - 16px);
++	pointer-events: auto;
++	background-color: var(--background-primary);
++	border: 1px solid var(--background-modifier-border);
++	border-radius: 12px;
++	box-shadow: var(--shadow-s, 0 4px 14px rgb(0 0 0 / 14%));
++}
++
++.dream-table-tools-bar {
++	display: flex;
++	flex-wrap: wrap;
++	align-items: center;
++	gap: 3px;
++	padding: 4px;
++}
++
++.dream-table-tools-selection {
++	z-index: 1;
++}
++
++.dream-table-tools-divider {
++	width: 1px;
++	height: 20px;
++	margin-inline: 3px;
++	background-color: var(--background-modifier-border);
++}
++
++.dream-table-tools .dream-table-tool {
++	display: inline-flex;
++	flex: none;
++	align-items: center;
++	justify-content: center;
++	gap: 3px;
++	width: auto;
++	min-width: 34px;
++	height: 34px;
++	padding: 0 7px;
++	border: 0;
++	border-radius: 7px;
++	box-shadow: none;
++	background: transparent;
++	color: var(--text-normal);
++	cursor: pointer;
++}
++
++.dream-table-tools .dream-table-tool:hover {
++	background-color: var(--background-modifier-hover);
++}
++
++.dream-table-tools .dream-table-tool[aria-pressed="true"],
++.dream-table-tools .dream-table-tool[aria-pressed="mixed"],
++.dream-table-tools .dream-table-tool[aria-expanded="true"] {
++	color: var(--text-accent);
++	background-color: color-mix(in srgb, var(--interactive-accent) 15%, var(--background-primary));
++}
++
++.dream-table-tools .dream-table-tool[aria-pressed="mixed"] {
++	box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--interactive-accent) 65%, transparent);
++}
++
++.dream-table-tools .dream-table-tool:focus-visible,
++.dream-table-tools .dream-table-tools-custom:focus-visible {
++	outline: 2px solid var(--interactive-accent);
++	outline-offset: -2px;
++}
++
++.dream-table-tool-icon,
++.dream-table-chevron {
++	flex: none;
++	width: 20px;
++	height: 20px;
++	fill: none;
++	stroke: currentColor;
++	stroke-width: 1.7;
++	stroke-linecap: round;
++	stroke-linejoin: round;
++}
++
++.dream-table-chevron {
++	width: 10px;
++	height: 10px;
++	opacity: 0.65;
++}
++
++.dream-table-tools-panel {
++	z-index: 2;
++	max-height: min(220px, 40vh);
++	padding: 6px;
++	overflow: auto;
++	overscroll-behavior: contain;
++}
++
++.dream-table-tools-alignment {
++	display: flex;
++	gap: 3px;
++}
++
++.dream-table-tools-palette {
++	padding: 4px;
++}
++
++.dream-table-tools-palette + .dream-table-tools-palette {
++	margin-top: 4px;
++}
++
++.dream-table-tools-palette-label {
++	margin-bottom: 6px;
++	font-size: var(--font-ui-small, 13px);
++	color: var(--text-muted);
++}
++
++.dream-table-tools-swatches {
++	display: grid;
++	grid-template-columns: repeat(auto-fit, minmax(24px, 1fr));
++	gap: 4px;
++	width: min(296px, calc(100vw - 38px));
++}
++
++.dream-table-tools .dream-table-tool-swatch {
++	width: 100%;
++	min-width: 0;
++	height: 26px;
++	padding: 0;
++	border: 1px solid var(--background-modifier-border);
++	border-radius: 5px;
++}
++
++.dream-table-tools .dream-table-tool-swatch:is(button) {
++	background: var(--dream-table-swatch-fill, transparent);
++	color: var(--dream-table-swatch-ink, var(--text-muted));
++}
++
++.dream-table-tools .dream-table-tool-swatch[aria-pressed="true"] {
++	outline: 2px solid var(--interactive-accent);
++	outline-offset: -2px;
++}
++
++.dream-table-tools .dream-table-tool-swatch .dream-table-tool-icon {
++	width: 16px;
++	height: 16px;
++}
++
++.dream-table-tools .dream-table-tools-custom {
++	padding: 3px;
++	cursor: pointer;
++}
++
++.dream-table-tools-tip {
++	position: absolute;
++	z-index: 3;
++	width: max-content;
++	max-width: calc(100vw - 16px);
++	padding: 4px 8px;
++	border-radius: 5px;
++	background-color: var(--background-modifier-message, #282734);
++	color: var(--text-on-accent, white);
++	font-size: var(--font-ui-smaller, 12px);
++	line-height: 1.45;
++	white-space: normal;
++}
++
+ /* ------------------------- value pickers (padding, line height, font) */
+ 
+ .dream-table-value-presets {
+diff --git a/tests/codeblock.test.ts b/tests/codeblock.test.ts
+index bad7529..881b091 100644
+--- a/tests/codeblock.test.ts
++++ b/tests/codeblock.test.ts
+@@ -35,20 +35,20 @@ describe("parseCodeBlock", () => {
+ 	it("reports YAML syntax errors instead of throwing", () => {
+ 		const result = parseCodeBlock("rows: [unclosed", parseYaml);
+ 		expect(result.ok).toBe(false);
+-		if (!result.ok) expect(result.errors[0]).toMatch(/^Invalid YAML: /);
++		if (!result.ok) expect(result.errors[0]).toMatch(/^YAML 格式无效。/);
+ 	});
+ 
+ 	it("handles parsers that throw non-Error values", () => {
+ 		const result = parseCodeBlock("x", () => {
+ 			throw "boom";
+ 		});
+-		expect(result).toEqual({ ok: false, errors: ["Invalid YAML: boom"] });
++		expect(result).toEqual({ ok: false, errors: ["YAML 格式无效。boom"] });
+ 	});
+ 
+ 	it("passes schema errors through", () => {
+ 		const result = parseCodeBlock("rows: [[a]]\nmerges: [A1]", parseYaml);
+ 		expect(result.ok).toBe(false);
+-		if (!result.ok) expect(result.errors[0]).toMatch(/more than one cell/);
++		if (!result.ok) expect(result.errors[0]).toMatch(/必须包含至少两个单元格/);
+ 	});
+ });
+ 
+diff --git a/tests/editor/TableEditor.test.ts b/tests/editor/TableEditor.test.ts
+index 85e789e..a032ef1 100644
+--- a/tests/editor/TableEditor.test.ts
++++ b/tests/editor/TableEditor.test.ts
+@@ -9,6 +9,7 @@ import {
+ 	type EditorState,
+ 	type TableEditorOptions,
+ } from "../../src/editor/TableEditor";
++import { TableToolbars } from "../../src/editor/TableToolbars";
+ import { CELLS_FORMAT } from "../../src/editor/clipboard";
+ import { UndoHistory } from "../../src/editor/history";
+ import type { RenderMarkdown } from "../../src/render/renderTable";
+@@ -409,7 +410,7 @@ describe("editing cells", () => {
+ 		expect(selected()).toBe("B2");
+ 	});
+ 
+-	it("tints only a selection of several cells", async () => {
++	it("tracks whether a selection spans several cells", async () => {
+ 		await mount(grid());
+ 		mouse(td("B2"), "mousedown");
+ 		expect(editor.root.classList.contains("has-single-selection")).toBe(true);
+@@ -417,6 +418,58 @@ describe("editing cells", () => {
+ 		expect(editor.root.classList.contains("has-single-selection")).toBe(false);
+ 	});
+ 
++	it("switches a textarea drag to cells, keeps that mode on return, and edits on a fresh click", async () => {
++		await mount(grid());
++		editor.startEdit({ row: 0, col: 0 });
++		input().value = "changed while editing";
++		mouse(input(), "mousedown");
++		mouse(td("A1"), "mouseover");
++		expect(editor.isEditing).toBe(true);
++		mouse(td("B1"), "mouseover");
++		expect(editor.isEditing).toBe(false);
++		expect(selected()).toBe("A1:B1");
++		expect(onChange).not.toHaveBeenCalled();
++		mouse(td("A1"), "mouseover");
++		mouse(td("A1"), "mouseup");
++		await flush();
++		expect(onChange).toHaveBeenCalledTimes(1);
++		expect(selected()).toBe("A1");
++		expect(editor.isEditing).toBe(false);
++
++		mouse(td("A1"), "mousedown");
++		mouse(td("A1"), "mouseup");
++		await flush();
++		expect(input().value).toBe("changed while editing");
++	});
++
++	it("converts a fast textarea drag when only mouseup lands in another cell", async () => {
++		await mount(grid());
++		editor.startEdit({ row: 0, col: 0 });
++		mouse(input(), "mousedown");
++		mouse(td("B1"), "mouseup");
++		expect(editor.isEditing).toBe(false);
++		expect(selected()).toBe("A1:B1");
++	});
++
++	it("keeps the edit opened by a click while the replacement view is rendering", async () => {
++		let finishMarkdown!: () => void;
++		const pending = new Promise<void>((resolve) => { finishMarkdown = resolve; });
++		editor = new TableEditor(container, grid(), {
++			renderMarkdown: async (text, cell) => { cell.textContent = text; await pending; },
++			onChange: async () => true,
++			initialState: { selection: { anchor: { row: 0, col: 0 }, focus: { row: 0, col: 0 } }, focused: true },
++		});
++		const rendering = editor.render();
++		mouse(td("A1"), "mousedown");
++		mouse(td("A1"), "mouseup");
++		await flush();
++		const focused = input();
++		finishMarkdown();
++		await rendering;
++		expect(editor.isEditing).toBe(true);
++		expect(document.activeElement).toBe(focused);
++	});
++
+ 	it("does not open a cell after dragging, Shift+click or Ctrl+click", async () => {
+ 		await mount(grid());
+ 		mouse(td("A1"), "mousedown");
+@@ -870,6 +923,215 @@ describe("context menu", () => {
+ 	});
+ });
+ 
++describe("floating toolbars", () => {
++	it("anchors table controls to the entry coordinate and restores their position after a render", async () => {
++		await mount(grid(2, 3));
++		container.classList.add("cm-scroller");
++		container.getBoundingClientRect = () => new DOMRect(100, 0, 700, 600);
++		const tableRect = () => new DOMRect(120, 200, 660, 100);
++		container.querySelector("table")!.getBoundingClientRect = tableRect;
++		container.querySelector(".dream-table-wrapper")!.getBoundingClientRect = tableRect;
++		const locateBar = () => {
++			const bar = document.querySelector<HTMLElement>(".dream-table-tools-table")!;
++			Object.defineProperty(bar, "offsetWidth", { value: 160 });
++			Object.defineProperty(bar, "offsetHeight", { value: 40 });
++			return bar;
++		};
++		const enter = (cell: string, clientX: number) =>
++			td(cell).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, clientX }));
++		const leave = (cell: string, relatedTarget: HTMLElement = document.body) =>
++			td(cell).dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget }));
++
++		let tools = new TableToolbars(editor, () => {});
++		try {
++			const bar = locateBar();
++			enter("A1", 320);
++			expect(bar.style.left).toBe("240px");
++			leave("A1", td("B1"));
++			enter("B1", 515);
++			expect(bar.style.left).toBe("240px");
++
++			leave("B1");
++			enter("A1", 125);
++			expect(bar.style.left).toBe("100px");
++			leave("A1");
++			enter("C1", 775);
++			expect(bar.style.left).toBe("640px");
++
++			leave("C1");
++			enter("B1", 520);
++			const state = tools.state;
++			tools.destroy();
++			tools = new TableToolbars(editor, () => {}, state);
++			const restored = locateBar();
++			tools.refresh();
++			expect(restored.hidden).toBe(false);
++			expect(restored.style.left).toBe("440px");
++		} finally {
++			tools.destroy();
++		}
++	});
++
++	it("styles a selected cell and hides selection tools when its text editor opens", async () => {
++		let tools: TableToolbars | undefined;
++		let write: Promise<boolean> | undefined;
++		await mount(grid(), { onSelectionChange: () => tools?.refresh() });
++		tools = new TableToolbars(editor, mutate => { write = editor.applyToolbarChange(mutate); });
++		try {
++			const bar = document.querySelector<HTMLElement>(".dream-table-tools-selection")!;
++			const panel = document.querySelector<HTMLElement>(".dream-table-tools-panel")!;
++			expect(bar.hidden).toBe(true);
++			mouse(td("B2"), "mousedown", { metaKey: true });
++			expect(bar.hidden).toBe(true);
++			mouse(td("B2"), "mouseup", { metaKey: true });
++			await flush();
++
++			expect(selected()).toBe("B2");
++			expect(editor.isEditing).toBe(false);
++			expect(bar.hidden).toBe(false);
++			const bold = bar.querySelector<HTMLButtonElement>("[data-tool-key='bold']")!;
++			expect(bold.getAttribute("aria-pressed")).toBe("false");
++			bold.click();
++			expect(await write).toBe(true);
++			expect(bold.getAttribute("aria-pressed")).toBe("true");
++
++			bar.querySelector<HTMLButtonElement>("[data-tool-key='align']")!.click();
++			expect(panel.hidden).toBe(false);
++			panel.querySelector<HTMLButtonElement>("[data-tool-key='center']")!.click();
++			expect(await write).toBe(true);
++			expect(editor.currentModel.getStyle(1, 1)).toMatchObject({ bold: true, align: "center" });
++			expect(editor.currentModel.getStyle(1, 0)).toEqual({});
++			expect(editor.currentModel.getStyle(0, 1)).toEqual({});
++			expect(panel.hidden).toBe(false);
++			mouse(td("B2"), "mousedown");
++			mouse(td("B2"), "mouseup");
++			await flush();
++
++			expect(editor.isEditing).toBe(true);
++			expect(bar.hidden).toBe(true);
++			expect(panel.hidden).toBe(true);
++			input().value = "unsaved draft";
++			press("Escape");
++			expect(input().value).toBe("B2");
++
++			await editor.commitEdit(0, 0, true, false);
++			expect(selected()).toBe("B2");
++			expect(bar.hidden).toBe(false);
++		} finally {
++			tools.destroy();
++		}
++	});
++
++	it("shows table controls on hover and keeps the draft and caret after a tool click", async () => {
++		let tools: TableToolbars | undefined;
++		let write: Promise<boolean> | undefined;
++		await mount(grid(), { onSelectionChange: () => tools?.refresh() });
++		tools = new TableToolbars(editor, mutate => { write = editor.applyToolbarChange(mutate); });
++		try {
++			editor.startEdit({ row: 0, col: 0 });
++			const bar = document.querySelector<HTMLElement>(".dream-table-tools-table")!;
++			expect(bar.hidden).toBe(true);
++
++			input().dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
++			expect(bar.hidden).toBe(false);
++			expect(document.querySelector<HTMLElement>(".dream-table-tools-selection")!.hidden).toBe(true);
++
++			input().value = "unsaved draft";
++			input().setSelectionRange(2, 5);
++			bar.querySelector<HTMLButtonElement>("[data-tool-key='header-row']")!.click();
++			expect(await write).toBe(true);
++			expect(editor.currentModel.highlightHeaderRow).toBe(true);
++			expect(editor.currentModel.getCell(0, 0)).toBe("A1");
++			expect(input().value).toBe("unsaved draft");
++			expect([input().selectionStart, input().selectionEnd]).toEqual([2, 5]);
++			expect(onChange.mock.calls[0]![1].editing).toMatchObject({ text: "unsaved draft", start: 2, end: 5 });
++		} finally {
++			tools.destroy();
++		}
++	});
++
++	it("keeps the draft and caret when saving a toolbar change fails", async () => {
++		await mount(grid());
++		editor.startEdit({ row: 0, col: 0 });
++		input().value = "unsaved draft";
++		input().setSelectionRange(4, 4);
++		onChange.mockResolvedValueOnce(false);
++
++		expect(await editor.applyToolbarChange(model => { model.highlightHeaderColumn = true; })).toBe(false);
++		expect(editor.currentModel.highlightHeaderColumn).toBe(false);
++		expect(input().value).toBe("unsaved draft");
++		expect(input().selectionStart).toBe(4);
++	});
++
++	it("measures rendered Markdown for fit without changing the open textarea", async () => {
++		await mount(grid(1, 2));
++		editor.startEdit({ row: 0, col: 0 });
++		const draft = input();
++		draft.value = "unsaved draft";
++		draft.setSelectionRange(3, 3);
++		const cell = td("A1");
++		cell.getBoundingClientRect = () => {
++			expect(draft.style.position).toBe("absolute");
++			expect(cell.textContent).toBe("A1");
++			return { width: 210 } as DOMRect;
++		};
++		const table = cell.closest("table")!;
++		expect(editor.measureFitColumnWidths(table)).toEqual([210, 120]);
++		expect(document.activeElement).toBe(draft);
++		expect(draft.value).toBe("unsaved draft");
++		expect(draft.selectionStart).toBe(3);
++		expect(draft.style.position).toBe("");
++		expect(cell.textContent).toBe("");
++	});
++});
++
++describe("column widths while editing", () => {
++	const initialWidths = [122.5, 81.25, 96.25];
++	const columns = () => Array.from(container.querySelectorAll("col"));
++	const displayedWidths = () => columns().map(col => col.style.width);
++
++	function mockColumnWidths(): void {
++		columns().forEach((col, index) => {
++			col.getBoundingClientRect = () => ({ width: initialWidths[index] }) as DOMRect;
++		});
++	}
++
++	it("keeps the current widths when opening a cell, saving it, and restoring the view", async () => {
++		await mount(grid());
++		mockColumnWidths();
++		editor.startEdit({ row: 0, col: 0 });
++		expect(displayedWidths()).toEqual(initialWidths.map(width => width + "px"));
++
++		input().value = "An edited cell with longer text";
++		await editor.commitEdit(0, 1);
++		expect(selected()).toBe("B1");
++		expect(displayedWidths()).toEqual(initialWidths.map(width => width + "px"));
++
++		const [model, state] = onChange.mock.calls[0]!;
++		expect(model.columnWidths).toEqual([null, null, null]);
++		editor.destroy();
++		await mount(model, { initialState: state });
++		expect(input().value).toBe("B1");
++		expect(displayedWidths()).toEqual(initialWidths.map(width => width + "px"));
++	});
++
++	it("keeps widths for direct content changes and applies explicitly saved widths", async () => {
++		await mount(grid());
++		mockColumnWidths();
++		await editor.applyChange(model => { model.setCell(0, 0, "Pasted content"); });
++		expect(displayedWidths()).toEqual(initialWidths.map(width => width + "px"));
++
++		const resize = (model: TableModel) => { model.setColumnWidth(0, 200); };
++		onChange.mockResolvedValueOnce(false);
++		expect(await editor.applyChange(resize)).toBe(false);
++		expect(displayedWidths()).toEqual(initialWidths.map(width => width + "px"));
++
++		expect(await editor.applyChange(resize)).toBe(true);
++		expect(displayedWidths()[0]).toBe("200px");
++		expect(editor.state.lockedColumnWidths).toBeUndefined();
++	});
++});
++
+ describe("column resizing", () => {
+ 	/** Lays out the rendered cells as a row of 100px columns starting at x=0. */
+ 	function layout(width = 100) {
+@@ -1167,6 +1429,60 @@ describe("clipboard", () => {
+ 		expect(editor.currentModel.getCell(1, 2)).toBe("A2");
+ 	});
+ 
++	it("pastes Markdown from the open cell, growing the grid and preserving existing styles", async () => {
++		const model = grid(2, 2);
++		model.applyStyle(r("B2"), { align: "center" });
++		await mount(model);
++		mouse(td("B2"), "dblclick");
++		expect(fire("paste", "| 来源 | 核对结果 |\n| :--- | ---: |\n| **样本** | `x\\|y` |").defaultPrevented).toBe(true);
++		await flush();
++		const pasted = editor.currentModel;
++		expect(pasted.toData().rows).toEqual([
++			["A1", "B1", ""],
++			["A2", "来源", "核对结果"],
++			["", "**样本**", "`x|y`"],
++		]);
++		expect(pasted.getStyle(1, 1)).toEqual({ align: "center" });
++		expect(selected()).toBe("B2:C3");
++		expect(onChange).toHaveBeenCalledTimes(1);
++	});
++
++	it("pastes a one-cell Markdown table into just the top-left of a selection", async () => {
++		await mount(grid());
++		selectRange("B1", "C2");
++		expect(fire("paste", "| 标题 |\n| --- |").defaultPrevented).toBe(true);
++		await flush();
++		expect(editor.currentModel.getCell(0, 1)).toBe("标题");
++		expect(editor.currentModel.getCell(1, 2)).toBe("C2");
++		expect(selected()).toBe("B1");
++	});
++
++	it("expands a collapsed table when the Markdown includes body rows", async () => {
++		const model = grid(2, 2);
++		model.setHeaderRows(1);
++		model.collapsed = true;
++		await mount(model);
++		mouse(td("A1"), "dblclick");
++		expect(fire("paste", "| 标题 |\n| --- |\n| 内容 |\n| 更多 |").defaultPrevented).toBe(true);
++		await flush();
++		expect(editor.currentModel.collapsed).toBe(false);
++		expect(editor.currentModel.toData().rows).toEqual([["标题", "B1"], ["内容", "B2"], ["更多", ""]]);
++	});
++
++	it("reports a Markdown paste that would lose values under a merge and keeps the draft", async () => {
++		const model = grid();
++		model.merge(r("A1:B1"));
++		const onError = vi.fn();
++		await mount(model, { onError });
++		mouse(td("A1"), "dblclick");
++		input().value = "draft";
++		expect(fire("paste", "| A | B |\n| --- | --- |").defaultPrevented).toBe(true);
++		expect(onError).toHaveBeenCalledTimes(1);
++		expect(onChange).not.toHaveBeenCalled();
++		expect(input().value).toBe("draft");
++		expect(editor.currentModel.getCell(0, 0)).toBe("A1");
++	});
++
+ 	it("leaves plain text pastes in the open cell to the browser", async () => {
+ 		await mount(grid());
+ 		mouse(td("A1"), "dblclick");
+diff --git a/tests/editor/actions.test.ts b/tests/editor/actions.test.ts
+index bcf4809..76bc3aa 100644
+--- a/tests/editor/actions.test.ts
++++ b/tests/editor/actions.test.ts
+@@ -66,6 +66,14 @@ describe("merge / unmerge", () => {
+ 		expect(m.merges).toEqual([]);
+ 	});
+ 
++	it("only offers merges that stay within the header or the body", () => {
++		const model = grid();
++		model.setHeaderRows(1);
++		expect(enabled("merge", model, "A1:B1")).toBe(true);
++		expect(enabled("merge", model, "A2:B3")).toBe(true);
++		expect(enabled("merge", model, "A1:A2")).toBe(false);
++	});
++
+ 	it("merge keeps the merged range selected", () => {
+ 		const m = grid();
+ 		expect(run("merge", m, "A1:B1")).toBe("A1:B1");
+diff --git a/tests/editor/borderPicker.test.ts b/tests/editor/borderPicker.test.ts
+index 254ac24..e464f30 100644
+--- a/tests/editor/borderPicker.test.ts
++++ b/tests/editor/borderPicker.test.ts
+@@ -48,14 +48,14 @@ describe("buildBorderPicker", () => {
+ 		option("width", "3").click();
+ 		option("color", "var(--text-muted)").click();
+ 		expect(onApply).not.toHaveBeenCalled();
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onApply).toHaveBeenCalledWith({ color: "var(--text-muted)", width: 3, style: "dotted" });
+ 	});
+ 
+ 	it("can switch a property back to Default", () => {
+ 		const { option, button, onApply } = setup({ color: "red", width: 2, style: "solid" });
+ 		option("width", "null").click();
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onApply).toHaveBeenCalledWith({ color: "red", width: null, style: "solid" });
+ 	});
+ 
+@@ -67,7 +67,7 @@ describe("buildBorderPicker", () => {
+ 		colorInput.dispatchEvent(new Event("input"));
+ 		expect(option("width", "null").classList.contains("is-active")).toBe(false);
+ 		expect(colorInput.classList.contains("is-active")).toBe(true);
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onApply).toHaveBeenCalledWith({ color: "#123abc", width: 9, style: null });
+ 	});
+ 
+@@ -76,7 +76,7 @@ describe("buildBorderPicker", () => {
+ 		widthInput.value = "50";
+ 		widthInput.dispatchEvent(new Event("input"));
+ 		expect(widthInput.classList.contains("is-invalid")).toBe(true);
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onApply).toHaveBeenCalledWith(EMPTY);
+ 	});
+ 
+diff --git a/tests/editor/clipboard.test.ts b/tests/editor/clipboard.test.ts
+index 9016899..779c652 100644
+--- a/tests/editor/clipboard.test.ts
++++ b/tests/editor/clipboard.test.ts
+@@ -103,24 +103,47 @@ describe("writeCells / readCells", () => {
+ 		const data = clipboard();
+ 		writeCells(data, [["a\nb"]]);
+ 		expect(data.store["text/plain"]).toBe("a\nb");
+-		expect(readCells(data)).toEqual({ cells: [["a\nb"]], fromTable: true });
++		expect(readCells(data)).toEqual({ cells: [["a\nb"]], source: "dream-table" });
+ 	});
+ 
+ 	it("pastes a copied cell holding a tab as one cell", () => {
+ 		const data = clipboard();
+ 		writeCells(data, [["a\tb"]]);
+ 		const pasted = clipboard({ "text/plain": "a\tb", [CELLS_FORMAT]: data.store[CELLS_FORMAT]! });
+-		expect(readCells(pasted)).toEqual({ cells: [["a\tb"]], fromTable: true });
++		expect(readCells(pasted)).toEqual({ cells: [["a\tb"]], source: "dream-table" });
+ 	});
+ 
+ 	it("recognises text copied from a table without the cells format, and parses anything else", () => {
+ 		writeCells(clipboard(), [["a"], ["b"]]);
+-		expect(readCells(clipboard({ "text/plain": "a\nb" }))).toEqual({ cells: [["a"], ["b"]], fromTable: true });
+-		expect(readCells(clipboard({ "text/plain": "x\ty" }))).toEqual({ cells: [["x", "y"]], fromTable: false });
++		expect(readCells(clipboard({ "text/plain": "a\nb" }))).toEqual({ cells: [["a"], ["b"]], source: "dream-table" });
++		expect(readCells(clipboard({ "text/plain": "x\ty" }))).toEqual({ cells: [["x", "y"]], source: "text" });
+ 	});
+ 
+ 	it("ignores malformed cells data", () => {
+ 		const data = clipboard({ "text/plain": "x\ty", [CELLS_FORMAT]: '[["a"],["b","c"]]' });
+-		expect(readCells(data)).toEqual({ cells: [["x", "y"]], fromTable: false });
++		expect(readCells(data)).toEqual({ cells: [["x", "y"]], source: "text" });
++	});
++
++	it("reads a standalone Markdown table, including escaping and wrapped cells", () => {
++		const text = "\r\n  A | B\r\n  :--- | ---:\r\n  [[note\\|alias]] | one<br>two\r\n  | **short** |\r\n";
++		expect(readCells(clipboard({ "text/plain": text }))).toEqual({
++			cells: [["A", "B"], ["[[note|alias]]", "one\ntwo"], ["**short**", ""]],
++			source: "markdown",
++		});
++	});
++
++	it("keeps a Markdown table inside a copied Dream Table cell intact", () => {
++		const text = "| A | B |\n|---|---|\n| x | y |";
++		const data = clipboard();
++		writeCells(data, [[text]]);
++		expect(readCells(data)).toEqual({ cells: [[text]], source: "dream-table" });
++	});
++
++	it.each([
++		"| A | B |\n| x | y |",
++		"| A | B |\n| --- |\n| x | y |",
++		"| A | B |\n| --- | --- |\n| x | y |\n\nMore text.",
++	])("leaves non-table or mixed clipboard text on its normal path", (text) => {
++		expect(readCells(clipboard({ "text/plain": text })).source).toBe("text");
+ 	});
+ });
+diff --git a/tests/editor/colorPicker.test.ts b/tests/editor/colorPicker.test.ts
+index 962c956..d7a102d 100644
+--- a/tests/editor/colorPicker.test.ts
++++ b/tests/editor/colorPicker.test.ts
+@@ -40,7 +40,7 @@ describe("buildColorPicker", () => {
+ 
+ 	it("picks null for None", () => {
+ 		const { container, onPick } = setup();
+-		const none = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "None")!;
++		const none = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "无颜色")!;
+ 		none.click();
+ 		expect(onPick).toHaveBeenCalledWith(null);
+ 	});
+diff --git a/tests/editor/fontPicker.test.ts b/tests/editor/fontPicker.test.ts
+index 0c98763..288becc 100644
+--- a/tests/editor/fontPicker.test.ts
++++ b/tests/editor/fontPicker.test.ts
+@@ -21,16 +21,16 @@ describe("buildFontSizePicker", () => {
+ 		const container = document.createElement("div");
+ 		const onPick = vi.fn();
+ 		buildFontSizePicker(container, { current: 13, resetLabel: "Use table font size", onPick });
+-		expect(buttonIn(container, "Small").classList.contains("is-active")).toBe(true);
+-		expect(buttonIn(container, "Small").textContent).toBe("Small · 13px");
++		expect(buttonIn(container, "小").classList.contains("is-active")).toBe(true);
++		expect(buttonIn(container, "小").textContent).toBe("小 · 13px");
+ 
+-		buttonIn(container, "Large").click();
++		buttonIn(container, "大").click();
+ 		const input = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+ 		input.value = "3";
+-		buttonIn(container, "Apply").click();
++		buttonIn(container, "应用").click();
+ 		expect(input.classList.contains("is-invalid")).toBe(true);
+ 		input.value = "22";
+-		buttonIn(container, "Apply").click();
++		buttonIn(container, "应用").click();
+ 		buttonIn(container, "Use table font size").click();
+ 		expect(onPick.mock.calls).toEqual([[20], [22], [null]]);
+ 	});
+@@ -51,7 +51,7 @@ describe("buildFontFamilyPicker", () => {
+ 
+ 	it("shows each preset in its own font and marks the current one", () => {
+ 		const { container, input } = setup("var(--font-monospace)");
+-		const mono = buttonIn(container, "Monospace");
++		const mono = buttonIn(container, "等宽字体");
+ 		expect(mono.style.fontFamily).toBe("var(--font-monospace)");
+ 		expect(mono.classList.contains("is-active")).toBe(true);
+ 		expect(input.value).toBe("");
+@@ -64,9 +64,9 @@ describe("buildFontFamilyPicker", () => {
+ 	it("picks a preset, a custom font, or the reset, and refuses invalid input", () => {
+ 		const { container, onPick, input } = setup();
+ 		expect(buttonIn(container, "Use table font").classList.contains("is-active")).toBe(true);
+-		buttonIn(container, "Serif").click();
++		buttonIn(container, "衬线字体").click();
+ 		input.value = "Arial; color: red";
+-		buttonIn(container, "Apply").click();
++		buttonIn(container, "应用").click();
+ 		expect(input.getAttribute("aria-invalid")).toBe("true");
+ 		input.value = ' "Fira Code", monospace ';
+ 		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+diff --git a/tests/editor/lineHeightPicker.test.ts b/tests/editor/lineHeightPicker.test.ts
+index e1698c1..636c9bf 100644
+--- a/tests/editor/lineHeightPicker.test.ts
++++ b/tests/editor/lineHeightPicker.test.ts
+@@ -21,13 +21,13 @@ describe("buildLineHeightPicker", () => {
+ 	it("shows presets without a unit", () => {
+ 		const { container } = setup();
+ 		const labels = Array.from(container.querySelectorAll(".dream-table-line-height-preset"), (b) => b.textContent);
+-		expect(labels).toEqual(["Tight · 1", "Snug · 1.25", "Normal · 1.5", "Relaxed · 1.75", "Loose · 2"]);
++		expect(labels).toEqual(["紧密 · 1", "略紧 · 1.25", "标准 · 1.5", "宽松 · 1.75", "疏松 · 2"]);
+ 	});
+ 
+ 	it("picks a preset and marks the current one", () => {
+ 		const { button, onPick } = setup(1.25);
+-		expect(button("Snug").classList.contains("is-active")).toBe(true);
+-		button("Loose").click();
++		expect(button("略紧").classList.contains("is-active")).toBe(true);
++		button("疏松").click();
+ 		expect(onPick).toHaveBeenCalledWith(2);
+ 	});
+ 
+@@ -35,10 +35,10 @@ describe("buildLineHeightPicker", () => {
+ 		const { button, input, onPick } = setup();
+ 		expect(input.step).toBe("0.05");
+ 		input.value = "1.35";
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onPick).toHaveBeenLastCalledWith(1.35);
+ 		input.value = "9";
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onPick).toHaveBeenCalledTimes(1);
+ 		expect(input.classList.contains("is-invalid")).toBe(true);
+ 	});
+diff --git a/tests/editor/paddingPicker.test.ts b/tests/editor/paddingPicker.test.ts
+index 737b2cd..119e046 100644
+--- a/tests/editor/paddingPicker.test.ts
++++ b/tests/editor/paddingPicker.test.ts
+@@ -21,12 +21,12 @@ describe("buildPaddingPicker", () => {
+ 	it("shows each preset with its size", () => {
+ 		const { container } = setup();
+ 		const labels = Array.from(container.querySelectorAll(".dream-table-padding-preset"), (b) => b.textContent);
+-		expect(labels).toEqual(["None · 0px", "Compact · 4px", "Normal · 8px", "Relaxed · 12px", "Spacious · 20px"]);
++		expect(labels).toEqual(["无 · 0px", "紧凑 · 4px", "标准 · 8px", "宽松 · 12px", "宽敞 · 20px"]);
+ 	});
+ 
+ 	it("picks a preset", () => {
+ 		const { button, onPick } = setup();
+-		button("Relaxed").click();
++		button("宽松").click();
+ 		expect(onPick).toHaveBeenCalledWith(12);
+ 	});
+ 
+@@ -38,7 +38,7 @@ describe("buildPaddingPicker", () => {
+ 
+ 	it("marks the current preset, or the reset button when nothing is set", () => {
+ 		const set = setup(4);
+-		expect(set.button("Compact").classList.contains("is-active")).toBe(true);
++		expect(set.button("紧凑").classList.contains("is-active")).toBe(true);
+ 		expect(set.input.value).toBe("4");
+ 		const unset = setup(null);
+ 		expect(unset.button("Use table padding").classList.contains("is-active")).toBe(true);
+@@ -48,7 +48,7 @@ describe("buildPaddingPicker", () => {
+ 	it("applies a custom value with the button or Enter", () => {
+ 		const { button, input, onPick } = setup();
+ 		input.value = "6";
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onPick).toHaveBeenLastCalledWith(6);
+ 		input.value = "30";
+ 		input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+@@ -58,7 +58,7 @@ describe("buildPaddingPicker", () => {
+ 	it.each(["", "-2", "2.5", "500", "abc"])("rejects custom value %j", (value) => {
+ 		const { button, input, onPick } = setup();
+ 		input.value = value;
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onPick).not.toHaveBeenCalled();
+ 		expect(input.classList.contains("is-invalid")).toBe(true);
+ 	});
+diff --git a/tests/editor/sizePicker.test.ts b/tests/editor/sizePicker.test.ts
+index eb62a39..e572bbb 100644
+--- a/tests/editor/sizePicker.test.ts
++++ b/tests/editor/sizePicker.test.ts
+@@ -19,17 +19,17 @@ describe("table size pickers", () => {
+ 		buildMaxHeightPicker(container, { current: 400, resetLabel: "Automatic", onPick });
+ 		const button = (text: string) =>
+ 			Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.startsWith(text))!;
+-		expect(button("Medium").classList.contains("is-active")).toBe(true);
+-		button("Large").click();
++		expect(button("中").classList.contains("is-active")).toBe(true);
++		button("大").click();
+ 		expect(onPick).toHaveBeenLastCalledWith(600);
+ 		button("Automatic").click();
+ 		expect(onPick).toHaveBeenLastCalledWith(null);
+ 		const input = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+ 		input.value = "20";
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(input.classList.contains("is-invalid")).toBe(true);
+ 		input.value = "450";
+-		button("Apply").click();
++		button("应用").click();
+ 		expect(onPick).toHaveBeenLastCalledWith(450);
+ 	});
+ 
+@@ -37,6 +37,6 @@ describe("table size pickers", () => {
+ 		const container = document.createElement("div");
+ 		buildMaxWidthPicker(container, { current: null, resetLabel: "Automatic", onPick: vi.fn() });
+ 		const labels = Array.from(container.querySelectorAll(".dream-table-max-width-preset"), (b) => b.textContent);
+-		expect(labels).toEqual(["Small · 400px", "Medium · 600px", "Large · 800px", "Extra large · 1000px"]);
++		expect(labels).toEqual(["小 · 400px", "中 · 600px", "大 · 800px", "特大 · 1000px"]);
+ 	});
+ });
+diff --git a/tests/model/TableModel.test.ts b/tests/model/TableModel.test.ts
+index 1fe2371..2164989 100644
+--- a/tests/model/TableModel.test.ts
++++ b/tests/model/TableModel.test.ts
+@@ -126,7 +126,7 @@ describe("cells", () => {
+ 	it("refuses to write into a cell hidden by a merge", () => {
+ 		const m = grid();
+ 		m.merge(r("A1:B2"));
+-		expect(() => m.setCell(1, 1, "x")).toThrow(/hidden by merge A1:B2/);
++		expect(() => m.setCell(1, 1, "x")).toThrow(/被合并范围 A1:B2 覆盖/);
+ 		m.setCell(0, 0, "anchor ok");
+ 		expect(m.getCell(0, 0)).toBe("anchor ok");
+ 	});
+@@ -166,13 +166,13 @@ describe("merge", () => {
+ 	it("rejects partial overlap with an existing merge", () => {
+ 		const m = grid();
+ 		m.merge(r("B2:C3"));
+-		expect(() => m.merge(r("A1:B2"))).toThrow(/partially overlaps merge B2:C3/);
++		expect(() => m.merge(r("A1:B2"))).toThrow(/与合并范围 B2:C3 部分重叠/);
+ 		expect(mergeAddresses(m)).toEqual(["B2:C3"]);
+ 	});
+ 
+ 	it("rejects single cells and out-of-bounds ranges", () => {
+ 		const m = grid(2, 2);
+-		expect(() => m.merge(r("A1"))).toThrow(/single cell/);
++		expect(() => m.merge(r("A1"))).toThrow(/合并需要至少两个单元格/);
+ 		expect(() => m.merge(r("A1:C1"))).toThrow(RangeError);
+ 	});
+ 
+diff --git a/tests/model/border.test.ts b/tests/model/border.test.ts
+index ff8b8f0..53597a8 100644
+--- a/tests/model/border.test.ts
++++ b/tests/model/border.test.ts
+@@ -40,15 +40,15 @@ describe("table border in the schema", () => {
+ 
+ 	it("reports each bad field", () => {
+ 		expect(errorsOf({ rows, border: { color: "nope!", width: 30, style: "groove", radius: 4 } })).toEqual([
+-			'border.color must be a color like "#ff0000", "red", or "var(--color-red)".',
+-			"border.width must be a whole number of pixels from 0 to 20.",
+-			"border.style must be one of solid, dashed, dotted, double, none.",
+-			"border has unknown field `radius`; use color, width, or style.",
++			'border.color 必须是颜色值，例如 "#ff0000"、"red" 或 "var(--color-red)"。',
++			"border.width 必须是 0 到 20 像素之间的整数。",
++			"border.style 必须选择以下值之一（solid、dashed、dotted、double、none）。",
++			"border 中的字段 `radius` 无法识别。请使用 color、width 或 style。",
+ 		]);
+ 	});
+ 
+ 	it("rejects a non-object", () => {
+-		expect(errorsOf({ rows, border: "1px solid red" })[0]).toMatch(/^`border` must be an object/);
++		expect(errorsOf({ rows, border: "1px solid red" })[0]).toMatch(/^`border` 必须是对象/);
+ 	});
+ });
+ 
+diff --git a/tests/model/font.test.ts b/tests/model/font.test.ts
+index 27422de..3f4b98e 100644
+--- a/tests/model/font.test.ts
++++ b/tests/model/font.test.ts
+@@ -57,8 +57,8 @@ describe("table font in the schema", () => {
+ 
+ 	it("rejects invalid values", () => {
+ 		expect(errorsOf({ rows, fontSize: "14px", fontFamily: "a;b" })).toEqual([
+-			"`fontSize` must be a whole number of pixels from 6 to 96.",
+-			'`fontFamily` must be a font name or a comma-separated list, e.g. "Georgia, serif" or "var(--font-monospace)".',
++			"`fontSize` 必须是 6 到 96 像素之间的整数。",
++			'`fontFamily` 必须是字体名称或以逗号分隔的列表，例如 "Georgia, serif" 或 "var(--font-monospace)"。',
+ 		]);
+ 	});
+ });
+@@ -80,8 +80,8 @@ describe("cell font in style rules", () => {
+ 
+ 	it("rejects invalid values", () => {
+ 		expect(errorsOf({ rows, styles: [{ range: "A1", fontSize: 200, script: "super" }] })).toEqual([
+-			"styles[0].fontSize must be a whole number of pixels from 6 to 96.",
+-			"styles[0].script must be one of sub, sup.",
++			"styles[0].fontSize 必须是 6 到 96 像素之间的整数。",
++			"styles[0].script 必须选择以下值之一（sub、sup）。",
+ 		]);
+ 	});
+ });
+diff --git a/tests/model/freeze.test.ts b/tests/model/freeze.test.ts
+index 4cddbad..a627fa0 100644
+--- a/tests/model/freeze.test.ts
++++ b/tests/model/freeze.test.ts
+@@ -38,10 +38,10 @@ describe("parsing freezeRows and freezeCols", () => {
+ 	});
+ 
+ 	it("rejects bad values", () => {
+-		expect(errors({ rows, freezeRows: -1 })).toEqual(["`freezeRows` must be the number of rows to freeze, e.g. 1."]);
+-		expect(errors({ rows, freezeCols: 1.5 })).toEqual(["`freezeCols` must be the number of columns to freeze, e.g. 1."]);
+-		expect(errors({ rows, freezeRows: 4 })).toEqual(["`freezeRows` is 4 but the table has only 3 rows."]);
+-		expect(errors({ rows, freezeCols: 4 })).toEqual(["`freezeCols` is 4 but the table has only 3 columns."]);
++		expect(errors({ rows, freezeRows: -1 })).toEqual(["`freezeRows` 必须是要冻结的行数，例如 1。"]);
++		expect(errors({ rows, freezeCols: 1.5 })).toEqual(["`freezeCols` 必须是要冻结的列数，例如 1。"]);
++		expect(errors({ rows, freezeRows: 4 })).toEqual(["`freezeRows` 的值 4 超过了表格的 3 行。"]);
++		expect(errors({ rows, freezeCols: 4 })).toEqual(["`freezeCols` 的值 4 超过了表格的 3 列。"]);
+ 	});
+ });
+ 
+diff --git a/tests/model/header.test.ts b/tests/model/header.test.ts
+index f226c40..ad50583 100644
+--- a/tests/model/header.test.ts
++++ b/tests/model/header.test.ts
+@@ -42,9 +42,9 @@ describe("parsing header and collapsed", () => {
+ 	it("rejects bad values", () => {
+ 		expect(errors({ rows: [["a"]], header: -1 })[0]).toMatch(/`header`/);
+ 		expect(errors({ rows: [["a"]], header: 1.5 })[0]).toMatch(/`header`/);
+-		expect(errors({ rows: [["a"]], header: 2 })[0]).toMatch(/only 1 rows/);
++		expect(errors({ rows: [["a"]], header: 2 })[0]).toMatch(/超过了表格总行数 1/);
+ 		expect(errors({ rows: [["a"]], header: 1, collapsed: "yes" })[0]).toMatch(/`collapsed`/);
+-		expect(errors({ rows: [["a"]], collapsed: true })[0]).toMatch(/needs a `header`/);
++		expect(errors({ rows: [["a"]], collapsed: true })[0]).toMatch(/必须设置 `header`/);
+ 	});
+ 
+ 	it("rejects a merge crossing the end of the header", () => {
+@@ -77,7 +77,7 @@ describe("header rows", () => {
+ 		expect(() => m.setHeaderRows(1)).toThrow(/A1:A2/);
+ 		expect(m.canSetHeaderRows(2)).toBe(true);
+ 		m.setHeaderRows(2);
+-		expect(() => m.merge(r("B2:B3"))).toThrow(/header/);
++		expect(() => m.merge(r("B2:B3"))).toThrow(/表头/);
+ 	});
+ 
+ 	it("rejects counts outside the table", () => {
+diff --git a/tests/model/lineHeight.test.ts b/tests/model/lineHeight.test.ts
+index 8c7b415..d4cbf6c 100644
+--- a/tests/model/lineHeight.test.ts
++++ b/tests/model/lineHeight.test.ts
+@@ -42,7 +42,7 @@ describe("table line height in the schema", () => {
+ 	});
+ 
+ 	it.each([0, 10, "2", "150%"])("rejects %j", (lineHeight) => {
+-		expect(errorsOf({ rows, lineHeight })).toEqual(["`lineHeight` must be a number from 0.5 to 5, e.g. 1.5."]);
++		expect(errorsOf({ rows, lineHeight })).toEqual(["`lineHeight` 必须是 0.5 到 5 之间的数值，例如 1.5。"]);
+ 	});
+ });
+ 
+@@ -60,7 +60,7 @@ describe("cell line height in style rules", () => {
+ 
+ 	it("rejects invalid values", () => {
+ 		expect(errorsOf({ rows, styles: [{ range: "A1", lineHeight: "2em" }] })).toEqual([
+-			"styles[0].lineHeight must be a number from 0.5 to 5, e.g. 1.5.",
++			"styles[0].lineHeight 必须是 0.5 到 5 之间的数值，例如 1.5。",
+ 		]);
+ 	});
+ });
+diff --git a/tests/model/padding.test.ts b/tests/model/padding.test.ts
+index 2c855e4..66d26eb 100644
+--- a/tests/model/padding.test.ts
++++ b/tests/model/padding.test.ts
+@@ -38,7 +38,7 @@ describe("table padding in the schema", () => {
+ 
+ 	it.each([-1, 2.5, "12px", 101])("rejects %j", (padding) => {
+ 		expect(errorsOf({ rows, padding })).toEqual([
+-			"`padding` must be a whole number of pixels from 0 to 100.",
++			"`padding` 必须是 0 到 100 像素之间的整数。",
+ 		]);
+ 	});
+ });
+@@ -50,7 +50,7 @@ describe("cell padding in style rules", () => {
+ 
+ 	it("rejects invalid values", () => {
+ 		expect(errorsOf({ rows, styles: [{ range: "A1", padding: "4px" }] })).toEqual([
+-			"styles[0].padding must be a whole number of pixels from 0 to 100.",
++			"styles[0].padding 必须是 0 到 100 像素之间的整数。",
+ 		]);
+ 	});
+ });
+diff --git a/tests/model/schema.test.ts b/tests/model/schema.test.ts
+index 206f17e..89b22ae 100644
+--- a/tests/model/schema.test.ts
++++ b/tests/model/schema.test.ts
+@@ -37,7 +37,12 @@ describe("parseTableData: valid input", () => {
+ 
+ 	it("allows a missing version, merges, and styles", () => {
+ 		const table = expectTable(parseTableData({ rows: [["a"]] }));
+-		expect(table).toEqual({ rows: [["a"]], merges: [], styles: [], widths: [null], padding: null, border: {}, lineHeight: null, fontSize: null, fontFamily: null, header: 0, collapsed: false, freezeRows: 0, freezeCols: 0, maxHeight: null, maxWidth: null });
++		expect(table).toEqual({
++			rows: [["a"]], merges: [], styles: [], widths: [null], padding: null, border: {},
++			lineHeight: null, fontSize: null, fontFamily: null, header: 0,
++			highlightHeaderRow: false, highlightHeaderColumn: false, collapsed: false,
++			freezeRows: 0, freezeCols: 0, maxHeight: null, maxWidth: null,
++		});
+ 	});
+ 
+ 	it("converts YAML scalars in cells to strings", () => {
+@@ -75,30 +80,30 @@ describe("parseTableData: invalid input", () => {
+ 	});
+ 
+ 	it("requires rows to be a list of lists", () => {
+-		expect(expectErrors(parseTableData({}))).toContain("`rows` must be a list of rows.");
+-		expect(expectErrors(parseTableData({ rows: ["a"] }))).toContain("rows[0] must be a list of cells.");
++		expect(expectErrors(parseTableData({}))).toContain("`rows` 必须是包含各行的列表。");
++		expect(expectErrors(parseTableData({ rows: ["a"] }))).toContain("rows[0] 必须是包含各单元格的列表。");
+ 	});
+ 
+ 	it("rejects nested objects in cells", () => {
+ 		expect(expectErrors(parseTableData({ rows: [["a", { b: 1 }]] }))).toContain(
+-			"rows[0][1] must be text, a number, or empty.",
++			"rows[0][1] 必须是文本、数字、布尔值或空值。",
+ 		);
+ 	});
+ 
+ 	it("rejects a version from the future", () => {
+ 		const [error] = expectErrors(parseTableData({ version: 99, rows: [] }));
+-		expect(error).toMatch(/version 99/);
++		expect(error).toMatch(/表格格式版本为 99/);
+ 	});
+ 
+ 	it.each([0, -1, 1.5, "1"])("rejects an invalid version: %j", (version) => {
+ 		expect(expectErrors(parseTableData({ version, rows: [] }))).toContain(
+-			"`version` must be a positive integer.",
++			"`version` 必须是正整数。",
+ 		);
+ 	});
+ 
+ 	it("rejects unknown top-level fields to catch typos", () => {
+ 		expect(expectErrors(parseTableData({ rows: [], merge: ["A1:B1"] }))).toContain(
+-			"Unknown field `merge`.",
++			"无法识别字段 `merge`。",
+ 		);
+ 	});
+ 
+@@ -111,23 +116,23 @@ describe("parseTableData: invalid input", () => {
+ 		it("rejects malformed ranges", () => {
+ 			const errors = expectErrors(parseTableData({ rows, merges: ["A1:", 5] }));
+ 			expect(errors).toEqual([
+-				'merges[0] has an invalid range "A1:".',
+-				'merges[1] must be a range like "A1:B2".',
++				'merges[0] 中的范围「A1:」无效。',
++				'merges[1] 必须是类似 A1:B2 的单元格范围。',
+ 			]);
+ 		});
+ 
+ 		it("rejects single-cell merges", () => {
+-			expect(expectErrors(parseTableData({ rows, merges: ["A1"] }))[0]).toMatch(/more than one cell/);
++			expect(expectErrors(parseTableData({ rows, merges: ["A1"] }))[0]).toMatch(/必须包含至少两个单元格/);
+ 		});
+ 
+ 		it("rejects merges outside the table", () => {
+-			expect(expectErrors(parseTableData({ rows, merges: ["A1:D1"] }))[0]).toMatch(/outside/);
+-			expect(expectErrors(parseTableData({ rows, merges: ["A2:A3"] }))[0]).toMatch(/outside/);
++			expect(expectErrors(parseTableData({ rows, merges: ["A1:D1"] }))[0]).toMatch(/超出了表格/);
++			expect(expectErrors(parseTableData({ rows, merges: ["A2:A3"] }))[0]).toMatch(/超出了表格/);
+ 		});
+ 
+ 		it("rejects overlapping merges", () => {
+ 			expect(expectErrors(parseTableData({ rows, merges: ["A1:B2", "B1:C1"] }))).toEqual([
+-				'merges[1] "B1:C1" overlaps merge "A1:B2".',
++				'merges[1] 中的范围「B1:C1」与合并范围「A1:B2」重叠。',
+ 			]);
+ 		});
+ 	});
+@@ -138,12 +143,12 @@ describe("parseTableData: invalid input", () => {
+ 		it("rejects unknown style properties", () => {
+ 			expect(
+ 				expectErrors(parseTableData({ rows, styles: [{ range: "A1", background: "red" }] })),
+-			).toContain("styles[0] has unknown style `background`.");
++			).toContain("styles[0] 中的样式 `background` 无法识别。");
+ 		});
+ 
+ 		it("requires a range", () => {
+ 			expect(expectErrors(parseTableData({ rows, styles: [{ bold: true }] }))).toContain(
+-				'styles[0].range must be a range like "A1:B2".',
++				'styles[0].range 必须是类似 A1:B2 的单元格范围。',
+ 			);
+ 		});
+ 
+@@ -157,7 +162,7 @@ describe("parseTableData: invalid input", () => {
+ 		])("rejects invalid %s value %j", (key, value) => {
+ 			const errors = expectErrors(parseTableData({ rows, styles: [{ range: "A1", [key]: value }] }));
+ 			expect(errors).toHaveLength(1);
+-			expect(errors[0]).toMatch(new RegExp(`^styles\\[0\\]\\.${key} must`));
++			expect(errors[0]).toMatch(new RegExp(`^styles\\[0\\]\\.${key} 必须`));
+ 		});
+ 
+ 		it("reports every error at once", () => {
+diff --git a/tests/model/serialize.test.ts b/tests/model/serialize.test.ts
+index 6c89a68..d31963d 100644
+--- a/tests/model/serialize.test.ts
++++ b/tests/model/serialize.test.ts
+@@ -96,4 +96,17 @@ describe("serializeTable: header", () => {
+ 			collapsed: true,
+ 		});
+ 	});
++
++	it("round-trips toolbar highlights and distinct text and cell fills", () => {
++		const source: TableData = {
++			version: 1,
++			rows: [["a", "b"]],
++			highlightHeaderRow: true,
++			highlightHeaderColumn: true,
++			styles: [{ range: "A1:B1", bg: "#ffaaaa", textBg: "#ffdd33", underline: true, strike: true }],
++		};
++		const result = TableModel.parse(roundTrip(source));
++		if (!result.ok) throw new Error(result.errors.join("; "));
++		expect(result.model.clone().toData()).toEqual(source);
++	});
+ });
+diff --git a/tests/model/tableSize.test.ts b/tests/model/tableSize.test.ts
+index 05fc8eb..59693b9 100644
+--- a/tests/model/tableSize.test.ts
++++ b/tests/model/tableSize.test.ts
+@@ -34,7 +34,7 @@ describe("maxHeight and maxWidth", () => {
+ 	});
+ 
+ 	it("reject sizes that are not whole pixels in range", () => {
+-		const message = (key: string) => `\`${key}\` must be a whole number of pixels from 50 to 10000.`;
++		const message = (key: string) => `\`${key}\` 必须是 50 到 10000 像素之间的整数。`;
+ 		expect(errors({ rows, maxHeight: 49 })).toEqual([message("maxHeight")]);
+ 		expect(errors({ rows, maxWidth: 10001 })).toEqual([message("maxWidth")]);
+ 		expect(errors({ rows, maxHeight: "400px" })).toEqual([message("maxHeight")]);
+diff --git a/tests/model/widths.test.ts b/tests/model/widths.test.ts
+index 177a168..009ff7b 100644
+--- a/tests/model/widths.test.ts
++++ b/tests/model/widths.test.ts
+@@ -29,16 +29,16 @@ describe("widths in the schema", () => {
+ 
+ 	it("rejects more widths than columns", () => {
+ 		expect(errors(parseTableData({ rows, widths: [50, 50, 50, 50] }))).toEqual([
+-			"`widths` has 4 entries but the table has only 3 columns.",
++			"`widths` 的 4 项列宽超过了表格的 3 列。",
+ 		]);
+ 	});
+ 
+ 	it.each([[10], [6000], ["100px"], [Number.NaN], [true]])("rejects width %j", (width) => {
+-		expect(errors(parseTableData({ rows, widths: [width] }))[0]).toMatch(/^widths\[0\] must be a number/);
++		expect(errors(parseTableData({ rows, widths: [width] }))[0]).toMatch(/^widths\[0\] 必须是 20 到 5000 之间的数值/);
+ 	});
+ 
+ 	it("rejects a non-list", () => {
+-		expect(errors(parseTableData({ rows, widths: 100 }))).toEqual(["`widths` must be a list of column widths."]);
++		expect(errors(parseTableData({ rows, widths: 100 }))).toEqual(["`widths` 必须是列宽列表。"]);
+ 	});
+ });
+ 

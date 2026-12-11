@@ -445,8 +445,21 @@ function insertTemplate(anchor, markdown, block) {
   commit(anchor, { from, to, insert }, start, end);
   return true;
 }
-function tableMarkdown(columns2, rows) {
+function tableMarkdown(columns2, rows, format = "markdown") {
   const headings = Array.from({ length: columns2 }, (_, index) => "列 " + (index + 1));
+  if (format === "dreamtable") {
+    const emptyRow = "  - " + JSON.stringify(Array(columns2).fill(""));
+    return [
+      fence + "dreamtable",
+      "version: 1",
+      "rows:",
+      "  - " + JSON.stringify(headings),
+      ...Array(rows - 1).fill(emptyRow),
+      "header: 1",
+      fence,
+      cursorMark
+    ].join("\n");
+  }
   if (rows === 1) headings[0] = cursorMark + headings[0] + cursorMark;
   const row = (cells) => "| " + cells.join(" | ") + " |";
   const lines = [row(headings), row(Array(columns2).fill("---"))];
@@ -1172,9 +1185,13 @@ var SlashInsertPlugin = class extends import_obsidian4.Plugin {
     if (!stillCurrent()) return;
     try {
       switch (choice.kind) {
-        case "table":
-          if (insert(tableMarkdown(choice.columns, choice.rows), true)) this.record(choice);
+        case "table": {
+          const { plugins } = this.app;
+          const dreamTable = plugins?.getPlugin?.("dream-table-personal") ?? plugins?.getPlugin?.("dream-table");
+          const format = dreamTable ? "dreamtable" : "markdown";
+          if (insert(tableMarkdown(choice.columns, choice.rows, format), true)) this.record(choice);
           return;
+        }
         case "code":
           if (insert(codeMarkdown(choice.language), true)) this.record(choice);
           return;

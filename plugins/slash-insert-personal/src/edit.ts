@@ -127,8 +127,17 @@ export function insertTemplate(anchor: Anchor, markdown: string, block: boolean)
   return true;
 }
 
-export function tableMarkdown(columns: number, rows: number): string {
+export function tableMarkdown(columns: number, rows: number, format: "markdown" | "dreamtable" = "markdown"): string {
   const headings = Array.from({ length: columns }, (_, index) => "列 " + (index + 1));
+  if (format === "dreamtable") {
+    const emptyRow = "  - " + JSON.stringify(Array(columns).fill(""));
+    // Leave the cursor below the fence so Live Preview renders the table.
+    return [
+      fence + "dreamtable", "version: 1", "rows:", "  - " + JSON.stringify(headings),
+      ...Array(rows - 1).fill(emptyRow), "header: 1", fence, cursorMark
+    ].join("\n");
+  }
+
   if (rows === 1) headings[0] = cursorMark + headings[0] + cursorMark;
   const row = (cells: string[]) => "| " + cells.join(" | ") + " |";
   const lines = [row(headings), row(Array(columns).fill("---"))];
