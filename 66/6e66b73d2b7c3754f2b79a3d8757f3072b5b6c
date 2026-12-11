@@ -1,0 +1,27 @@
+plugins/dragger-personal/README.md
+  s_209218910ad81c::t_ea5e3a9a07610f 15,23
+plugins/dragger-personal/engine.patch
+  s_209218910ad81c::t_dfbd80e181411c 87,90,130-165,171,187,195,210-228,241-249,624,631-632,636,650-652,654-655,657-659,662-676,678,691
+plugins/dragger-personal/main.js
+  s_209218910ad81c::t_b494f0d54dd6a0 1661-1662,1665-1680,1682,3522,3539,3550-3556,3561,3567-3575,6494,6503,6531-6532,6538,6543-6545
+plugins/dragger-personal/manifest.json
+  s_209218910ad81c::t_86aa97e2723bf6 4
+plugins/dragger-personal/personal.patch
+  s_209218910ad81c::t_16f61162a54ea6 2,12,35,97,201,229,235,252,265-325,364,434,725,1033,1196-1207,1287,1302,1336-1337,1341,1355-1358,1390-1392,1401,1449,1549,1561,1582,1612,1621,1629,1644,1665
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "666e66b73d2b7c3754f2b79a3d8757f3072b5b6c",
+  "prompts": {},
+  "sessions": {
+    "s_209218910ad81c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26474-aac0-7801-bd50-c9a6ffbd950e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    }
+  }
+}
