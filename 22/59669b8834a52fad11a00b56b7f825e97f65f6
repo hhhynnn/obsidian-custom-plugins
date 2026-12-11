@@ -1,0 +1,89 @@
+plugins/dragger-personal/LICENSE
+  s_b1474a1e2aec8f::t_36da6fe2b32abf 1-21
+plugins/dragger-personal/README.md
+  s_e4b46876274017::t_80005a4f29a736 1-43
+plugins/dragger-personal/engine.patch
+  s_e4b46876274017::t_b0e6d3f5b8e69f 1-1796
+plugins/dragger-personal/main.js
+  s_7fa2814748e295::t_268a0e04e8370e 1-8360
+plugins/dragger-personal/manifest.json
+  s_e4b46876274017::t_c0d524603fe520 1-10
+plugins/dragger-personal/personal.patch
+  s_7fa2814748e295::t_714b8ba94922ce 1-3505
+plugins/dragger-personal/styles.css
+  s_7fa2814748e295::t_599861e5fba5f3 1-767
+plugins/dream-table-personal/LICENSE
+  s_b1474a1e2aec8f::t_94bb1bbacc667a 1-21
+plugins/dream-table-personal/main.js
+  s_b1474a1e2aec8f::t_1ea21d03bfd71f 1-45
+plugins/dream-table-personal/manifest.json
+  s_b1474a1e2aec8f::t_1aa0feae534829 1-10
+plugins/dream-table-personal/personal.patch
+  s_b1474a1e2aec8f::t_3fb799c4af5ca7 1-4336
+plugins/dream-table-personal/styles.css
+  s_b1474a1e2aec8f::t_d62389c5bf515e 1-737
+plugins/gantt-calendar-personal/main.js
+  s_ef065d20cdebd7::t_0919f2a528a96f 3447-3471,4211-4236
+plugins/realclaudian-personal/main.js
+  s_23eb19046d6b98::t_24951d6540511f 1046,1343-1412,1426,1571-1576,1578-1704,1899-1962,2034-2067,2069-2147,2225-2602,2662-2673,2706-2729,2746
+plugins/realclaudian-personal/styles.css
+  s_c500199e9d647b::t_02689a0e89cdfb 1,4,6-9,11-19,46-47,186-445
+plugins/slash-insert-personal/main.js
+  s_b1474a1e2aec8f::t_09d3fc79d3154a 448,450-462,1188-1192,1194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2259669b8834a52fad11a00b56b7f825e97f65f6",
+  "prompts": {},
+  "sessions": {
+    "s_23eb19046d6b98": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2640c-7350-7c60-bb99-ac622fae3cd7",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    },
+    "s_7fa2814748e295": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a263e8-1fda-70a3-bf39-7bd3002d72bc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    },
+    "s_b1474a1e2aec8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a262e4-6d46-7380-9c90-9631d3d3d9e9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    },
+    "s_c500199e9d647b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a263b5-b39f-7933-b420-b84626ab98e0",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    },
+    "s_e4b46876274017": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2639e-03e2-76c1-92e0-161034b9a07d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    },
+    "s_ef065d20cdebd7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26349-e940-7d72-b8fc-13dde1c733c7",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hhhynnn <hhhynnn@users.noreply.github.com>"
+    }
+  }
+}
