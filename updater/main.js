@@ -10,7 +10,6 @@ const run = promisify(execFile);
 const assets = ["manifest.json", "main.js", "styles.css"];
 const packages = {
   "realclaudian-personal": "claudian-view",
-  "gantt-calendar-personal": "gantt-calendar-view",
 };
 const updateRef = "refs/remotes/origin/main";
 const gitOptions = {
@@ -139,8 +138,7 @@ module.exports = class PersonalPluginUpdates extends Plugin {
       const plugin = this.app.plugins.getPlugin(id);
       if (!stdout.includes("Reloaded:") || !plugin) throw new Error(`${id} 无法重新加载`);
       if (!openViews.has(id) || this.app.workspace.getLeavesOfType(packages[id]).length) continue;
-      if (id === "gantt-calendar-personal") await plugin.activateView();
-      else await plugin.views.activateView();
+      await plugin.views.activateView();
     }
   }
 };
